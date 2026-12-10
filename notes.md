@@ -1,0 +1,14 @@
+Realizations:
+- There are no connectors at division borders, so segments can continue straight through
+- Any segment less than at least 300m is likely skippable
+    - not true because of exits/ramps
+    - can filter to 300m except ramps which have no length min (MAYBE???????)
+- I need to somehow join segments with connectors that have driveways/dead ends
+- safe to eliminate residential class roads, if they aren't a dead end they're unlikely to run very far without another connection
+    - eliminates dead ends by proxy?
+- I can consider directionality of intersections by considering whether they are connected at 0 or 1 to the road they're connected to, BUT only if there is an access restriction listed in the road.
+- I can try to join the roads on the intersections at each of their ends.
+    - In practice, this would probably be done by querying the connectors where they are at 0 on a road and then joining that on the next valid 1 connector when following each of their connected roads
+    - valid means non-residential, and connects to a road in a valid direction
+        - i.e. is not a 1 when the road it connects to is denied backwards
+    - I would have to sort of recursively select until I find a valid intersection? this may be something to do in python
