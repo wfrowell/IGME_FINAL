@@ -3,3 +3,6 @@ duckdb>=2.0
 geopandas
 folium
 pandas
+geopandas
+heapq
+shapely
