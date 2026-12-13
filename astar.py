@@ -11,7 +11,7 @@ class Node:
         self.g = float('inf')
         self.h = 0
 
-def tracePath(nodes: dict, dst_id):
+def getPath(nodes: dict, dst_id):
     path = []
     cur_id = dst_id
 
@@ -23,6 +23,9 @@ def tracePath(nodes: dict, dst_id):
     path.append(cur_id)
     path.reverse()
 
+    return path
+
+def printPathTrace(path: list):
     print("Path: ")
     for cell in path:
         print("->", cell, end=" ")
@@ -87,10 +90,12 @@ def astarSB(adjDict, coords, src_id: str, dst_id: str):
                 nodes[neighbor_id].parent_id = conn_id
 
                 print('dest found')
+                
+                path = getPath(nodes, dst_id)
 
-                tracePath(nodes, dst_id)
+                printPathTrace(path)
 
-                return
+                return path
 
             # calc costs
             g = nodes[conn_id].g + ( length_m / max_speed_mps ) # time cost
@@ -110,4 +115,5 @@ def astarSB(adjDict, coords, src_id: str, dst_id: str):
                 )
     
     # tracePath(nodes, dst_id)
-    return nodes
+    print('no path found')
+    return None

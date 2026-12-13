@@ -1,7 +1,16 @@
+import geopandas as gpd
+import duckdb
 from load import *
 from astar import *
 from collections import defaultdict
-import duckdb
+from shapely.geometry import LineString
+
+# roughly from gemini; turns the list of cids into a geopandas path
+def fetchRouteLine(con, path) -> LineString:
+    if len(path) < 2:
+        raise ValueError("Path must contain at least two connectors.")
+
+    
 
 def findWorstMissedTurn(region: str):
     con = duckdb.connect('local.ddb') 
@@ -42,7 +51,12 @@ def findWorstMissedTurn(region: str):
     for from_id, neighbor_id, max_speed_mps, length_m, road_id in edges:
         adjDict[from_id].append((neighbor_id, max_speed_mps, length_m, road_id))
 
-    astarSB(adjDict, coordsDict, src_id='ea0aafb0-e1f9-46cd-b2e6-70da7b7f941d', dst_id='d1d1d6bd-f46f-4ab0-95cc-6405e9c505c7')
+    path = astarSB(adjDict, coordsDict, src_id='ea0aafb0-e1f9-46cd-b2e6-70da7b7f941d', dst_id='d1d1d6bd-f46f-4ab0-95cc-6405e9c505c7')
+
+    if path is None:
+        return
+
+    
 
 
 if __name__ == '__main__':
