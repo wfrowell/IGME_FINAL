@@ -11,7 +11,7 @@ def load(region: str):
     con.execute("""
         INSTALL spatial; LOAD spatial;
         INSTALL httpfs;  LOAD httpfs;
-        ATTACH 'https://stac.overturemaps.org/latest.ddb' AS overture (READ_ONLY)
+        ATTACH 'https://stac.overturemaps.org/latest.ddb' AS overture (READ_ONLY);
 
         SET geometry_always_xy = true;
     """)
@@ -37,16 +37,14 @@ def load(region: str):
     """)
 
     # get region geometry
-    xmin, ymin, xmax, ymax, boundary = con.sql(f"""
-        SELECT  bbox.xmin,
-                bbox.ymin,
-                bbox.xmax,
-                bbox.ymax,
-                geometry
-        FROM {region}_bounds;
-    """).materialize().fetchall()[0]
+    con.execute(f"""
+        SET variable boundary = (SELECT geometry FROM {region}_bounds LIMIT 1);
 
-    print(xmin, ymin, xmax, ymax)
+        SET variable xmin = (SELECT bbox.xmin FROM {region}_bounds LIMIT 1);
+        SET variable ymin = (SELECT bbox.ymin FROM {region}_bounds LIMIT 1);
+        SET variable xmax = (SELECT bbox.xmax FROM {region}_bounds LIMIT 1);
+        SET variable ymax = (SELECT bbox.ymax FROM {region}_bounds LIMIT 1);
+    """)
 
     # generate roads
     con.execute(f"""
@@ -65,19 +63,19 @@ def load(region: str):
             FROM overture.segment
                 WHERE   subtype = 'road'
                 AND     class IN ('motorway', 'primary', 'secondary', 'tertiary', 'trunk', 'unclassified', 'unknown')
-                AND     (ST_Length_Spheroid(geometry) > 300 OR class = 'trunk' OR subclass = 'link')
-                AND     bbox.xmin > {xmin}
-                AND     bbox.ymin > {ymin}
-                AND     bbox.xmax < {xmax}
-                AND     bbox.ymax < {ymax}
-                AND     ST_Intersects(geometry, {boundary})
+                -- AND     (ST_Length_Spheroid(geometry) > 300 OR class = 'trunk' OR subclass = 'link')
+                AND     bbox.xmin > getvariable('xmin')
+                AND     bbox.ymin > getvariable('ymin')
+                AND     bbox.xmax < getvariable('xmax')
+                AND     bbox.ymax < getvariable('ymax')
+                AND     ST_Intersects(geometry, getvariable('boundary'))
             ORDER BY ST_Hilbert(
                 geometry,
-                ST_Extent(ST_MakeEnvelope( {xmin}, {ymin}, {xmax}, {ymax} ))
+                ST_Extent(ST_MakeEnvelope( getvariable('xmin'), getvariable('ymin'), getvariable('xmax'), getvariable('ymax') ))
             );
 
         CREATE INDEX roads_{region}_geom_idx ON roads_{region} USING RTREE (geometry);
-        CREATE INDEX intersections_{region}_id_idx ON intersections_{region} (id);
+        CREATE INDEX roads_{region}_id_idx ON roads_{region} (id);
     """)
 
     # generate intersections / edge table
@@ -87,8 +85,10 @@ def load(region: str):
         WITH road_endpoints AS (
             SELECT
                 id AS r_id,
+                class,
                 access_restrictions AS access,
                 ST_Length_Spheroid(geometry) AS length_m,
+                speed_limits,
                 list_filter(connectors, lambda c : c.at = 0)[1].connector_id AS start_connector_id,
                 list_filter(connectors, lambda c : c.at = 1)[1].connector_id AS end_connector_id,
 
@@ -108,7 +108,27 @@ def load(region: str):
                         lambda ar : ar.access_type = 'denied'
                             AND (ar."when".heading = 'backward' OR ar."when".heading IS NULL)
                             AND (ar."when".mode IS NULL OR list_contains(ar."when".mode, 'motor_vehicle'))
-                    )) = 0 AS backward_allowed
+                    )) = 0 AS backward_allowed,
+            
+        --  Get speed limits for time cost calculation
+
+                list_filter(
+                    COALESCE(speed_limits, []),
+                    lambda sl : sl.max_speed.value > 0
+                        AND (sl."when".heading = 'forward' OR sl."when".heading IS NULL)
+                        AND (sl."when".mode IS NULL OR list_has_any(sl."when".mode, ['car', 'motor_vehicle', 'vehicle']))
+                        AND sl."when".during IS NULL
+                        AND sl."when".vehicle IS NULL
+                )[-1].max_speed AS forward_max_speed,
+                list_filter(
+                        COALESCE(speed_limits, []),
+                        lambda sl : sl.max_speed.value > 0
+                            AND (sl."when".heading = 'backward' OR sl."when".heading IS NULL)
+                            AND (sl."when".mode IS NULL OR list_has_any(sl."when".mode, ['car', 'motor_vehicle', 'vehicle']))
+                            AND sl."when".during IS NULL
+                            AND sl."when".vehicle IS NULL
+                )[-1].max_speed AS backward_max_speed
+
             FROM roads_{region}
         ),
         directed_edges AS (
@@ -117,11 +137,13 @@ def load(region: str):
                 start_connector_id AS from_connector_id,
                 end_connector_id   AS to_connector_id,
                 r_id,
+                class,
                 access,
-                length_m
+                length_m,
+                forward_max_speed AS max_speed
             FROM road_endpoints
             WHERE forward_allowed
-            AND start_connector_id IS NOT NULL
+              AND start_connector_id IS NOT NULL
 
             UNION ALL
 
@@ -130,11 +152,13 @@ def load(region: str):
                 end_connector_id   AS from_connector_id,
                 start_connector_id AS to_connector_id,
                 r_id,
+                class,
                 access,
-                length_m
+                length_m,
+                backward_max_speed AS max_speed
             FROM road_endpoints
             WHERE backward_allowed
-            AND end_connector_id IS NOT NULL
+              AND end_connector_id IS NOT NULL
         )
         SELECT
             c.id,
@@ -142,26 +166,41 @@ def load(region: str):
             c.geometry,
             e.r_id AS connecting_road_id,
             e.access,
-            e.length_m,
-            e.to_connector_id AS neighbor_id
+            e.length_m,                             -- in meters
+            e.to_connector_id AS neighbor_id,
+            e.max_speed,                            -- contains speed limit and unit
+            CASE e.max_speed.unit                   -- convert to mps to calculate with length in meters
+                WHEN 'mph'  THEN e.max_speed.value * 0.44704
+                WHEN 'km/h' THEN e.max_speed.value / 3.6
+                ELSE CASE e.class
+                    WHEN 'motorway'     THEN 29.1 -- ~65 mph
+                    WHEN 'trunk'        THEN 24.6 -- ~55 mph
+                    WHEN 'primary'      THEN 20.1 -- ~45 mph
+                    WHEN 'secondary'    THEN 15.6 -- ~35 mph
+                    WHEN 'tertiary'     THEN 13.4 -- ~30 mph
+                    WHEN 'residential'  THEN 11.2 -- ~25 mph
+                    WHEN 'unclassified' THEN 11.2 -- ~25 mph
+                    ELSE 8.9                      -- ~20 mph fallback
+                END
+            END AS max_speed_mps,
         FROM directed_edges AS e
             JOIN (
                 SELECT id, bbox, geometry
-                FROM connector
-                    WHERE   bbox.xmin >= {xmin}
-                    AND     bbox.ymin >= {ymin}
-                    AND     bbox.xmax <= {xmax}
-                    AND     bbox.ymax <= {ymax}
-                    AND     ST_Intersects(geometry, {boundary})
+                FROM overture.connector
+                    WHERE   bbox.xmin >= getvariable('xmin')
+                    AND     bbox.ymin >= getvariable('ymin')
+                    AND     bbox.xmax <= getvariable('xmax')
+                    AND     bbox.ymax <= getvariable('ymax')
+                    AND     ST_Intersects(geometry, getvariable('boundary'))
             ) AS c 
             ON c.id = e.from_connector_id
         ORDER BY ST_Hilbert(
             c.geometry,
-            ST_Extent(ST_MakeEnvelope( {xmin}, {ymin}, {xmax}, {ymax} ))
+            ST_Extent(ST_MakeEnvelope( getvariable('xmin'), getvariable('ymin'), getvariable('xmax'), getvariable('ymax') ))
         );
 
-        CREATE INDEX intersections_{region}_geom_idx ON intersections_{region} USING RTREE(geometry)
-        CREATE INDEX roads_{region}_id_idx ON roads_{region} (id);
+        CREATE INDEX intersections_{region}_geom_idx ON intersections_{region} USING RTREE(geometry);
+        CREATE INDEX intersections_{region}_id_idx ON intersections_{region} (id);
     """)
 
     con.close()

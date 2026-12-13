@@ -1,5 +1,6 @@
 import heapq
 import shapely
+from collections import defaultdict
 from math import cos, sin, asin, radians, sqrt
 
 class Node:
@@ -10,10 +11,27 @@ class Node:
         self.g = float('inf')
         self.h = 0
 
+def tracePath(nodes: dict, dst_id):
+    path = []
+    cur_id = dst_id
 
-# Calculate distance between 2 connectors (A -> B) on map using haversine formula
+    # only home/src connector has itself as its parent
+    while not (nodes[cur_id].parent_id == cur_id):
+        path.append(cur_id)
+        cur_id = nodes[cur_id].parent_id
+
+    path.append(cur_id)
+    path.reverse()
+
+    print("Path: ")
+    for cell in path:
+        print("->", cell, end=" ")
+
+    print()
+
+# Calculate distance between 2 connectors (A -> B) on map using haversine formula (sphere distance)
 # * 0.995 to adjust for difference between WGS84 and spherical measures
-def calc_h(idA, idB, coords:list):
+def calc_haversine(idA, idB, coords):
     lonA, latA = map(radians, coords[idA])
     lonB, latB = map(radians, coords[idB])
 
@@ -25,19 +43,71 @@ def calc_h(idA, idB, coords:list):
     return 0.995 * 6_371_008.8 * 2 * asin(sqrt(a))
 
 # the SB stands for second-best; this algorithm skips over the best route, which in this case is taking the road from intersections src to dst.
-def astarSB(adjList, coords, src_id: str, dst_id: str) -> list:
+def astarSB(adjDict, coords, src_id: str, dst_id: str):
     if src_id == dst_id:
         return None
 
-    # list of visited IDs. Will not initially include the source ID in case a loopback is the best route.
-    visited = list()
+    # bool dict of visited IDs. Will not initially include the source ID in case a loopback is the best route.
+    visited = defaultdict()
 
     # info about nodes; key is id, value is Node
-    nodes = dict(str, Node)
+    nodes = defaultdict()
 
     nodes[src_id] = Node()
 
     nodes[src_id].f = 0
     nodes[src_id].g = 0
     nodes[src_id].h = 0
-    nodes
+    nodes[src_id].parent_id = src_id
+
+    # list of visitable intersections
+    openConns = []
+    heapq.heappush(openConns, (0.0, src_id))
+
+    while openConns:
+        _, conn_id = heapq.heappop(openConns)
+        
+        # get neighbors
+        adj = adjDict[conn_id]
+        
+        if visited.get(conn_id):
+            continue
+        
+        visited[conn_id] = True
+
+        # neighbor id is the connector we are currently looking at
+        for neighbor_id, max_speed_mps, length_m, road_id in adj:
+            if visited.get(neighbor_id) or not coords.get(neighbor_id):
+                continue
+
+            # initialize entry in dict
+            nodes.setdefault(neighbor_id, Node())
+
+            if neighbor_id == dst_id:
+                nodes[neighbor_id].parent_id = conn_id
+
+                print('dest found')
+
+                tracePath(nodes, dst_id)
+
+                return
+
+            # calc costs
+            g = nodes[conn_id].g + ( length_m / max_speed_mps ) # time cost
+            h = calc_haversine(neighbor_id, dst_id, coords)
+            f = g + h
+
+            if nodes[neighbor_id].f > f:
+                nodes[neighbor_id].f = f
+                nodes[neighbor_id].g = g
+                nodes[neighbor_id].h = h
+                
+                nodes[neighbor_id].parent_id = conn_id
+
+                heapq.heappush(
+                    openConns,
+                    (f, neighbor_id)
+                )
+    
+    # tracePath(nodes, dst_id)
+    return nodes
