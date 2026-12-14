@@ -1,13 +1,29 @@
+import time
 import geopandas as gpd
 import duckdb
 import os
+import folium
+import pyarrow as pa
+import webbrowser
 from load import *
 from astar import *
 from collections import defaultdict, Counter
-from shapely.geometry import LineString
+
+# -gemini; 
+COLUMNS = ["from_id", "to_id", "road_id", "miss_cost", "path", "roads"]
+BATCH_SIZE = 10000
+def flush_turns(con, region, buffer):
+    if not buffer:
+        return
+    batch = pa.Table.from_arrays(
+        [pa.array(col) for col in zip(*buffer)],
+        names=COLUMNS,
+    )
+    con.execute(f"INSERT INTO worst_turns_{region} SELECT * FROM batch")
+    buffer.clear()
 
 # -gemini; turns the list of cids into a geopandas path
-def fetchRouteLine(con: duckdb.DuckDBPyConnection, region: str, connector_path: list[str], connRoads: list[str]) -> LineString:
+def fetchRouteLine(con: duckdb.DuckDBPyConnection, region: str, connector_path: list[str], connRoads: list[str]) -> gpd.GeoDataFrame:
     if len(connector_path) < 2:
         raise ValueError("Path must contain at least two connectors.")
 
@@ -50,23 +66,66 @@ def fetchRouteLine(con: duckdb.DuckDBPyConnection, region: str, connector_path: 
         ORDER BY m.step
     """, [steps, from_ids, to_ids, connRoads]).fetchall()
 
-    # Stitch ordered segments into one continuous LineString
-    coords = []
-    for _, _, wkb in rows:
-        pts = list(shapely.from_wkb(bytes(wkb)).coords)
-        if coords and coords[-1] == pts[0]:
-            coords.extend(pts[1:])  # avoid duplicate junction vertex
-        else:
-            coords.extend(pts)
+    route_gdf = gpd.GeoDataFrame(
+        [
+            {
+                "step": step,
+                "road_id": road_id,
+                "geometry": shapely.from_wkb(bytes(wkb)),
+            }
+            for step, road_id, wkb in rows
+        ],
+        crs="EPSG:4326",
+    )
 
-    return LineString(coords)
+    return route_gdf
 
-def createGPDVisual(routeLine: LineString, region: str, from_id: str=None, to_id: str=None):
-    m = gpd.GeoSeries([routeLine], crs="EPSG:4326").explore(
+def createGPDVisual(routeLine: gpd.GeoDataFrame, region: str, coords, from_id: str=None, to_id: str=None):
+    m = routeLine.explore(
         color="#2563eb",
         style_kwds={"weight": 5},
-        tiles='Esri.WorldStreetMap'
+        tiles='Esri.WorldStreetMap',
+        highlight=True,
+        tooltip=["step", "road_id"]
     )
+
+    # 3. Resolve start/end coordinates
+    # Prefer `coords` dict if available (immune to un-reversed segment endpoints).
+    # Swap unpacking if your `coords` dict stores (lat, lon) instead of (lon, lat).
+    start_lon, start_lat = (
+        coords[from_id]
+        if from_id is not None and from_id in coords
+        else routeLine.geometry.iloc[0].coords[0]
+    )
+    end_lon, end_lat = (
+        coords[to_id]
+        if to_id is not None and to_id in coords
+        else routeLine.geometry.iloc[-1].coords[-1]
+    )
+
+    # 4. Highlight start (green) and end (red) connectors
+    # Note: Folium expects [lat, lon], opposite of Shapely's (lon, lat)
+    folium.CircleMarker(
+        location=[start_lat, start_lon],
+        radius=8,
+        color="#ffffff",
+        weight=2,
+        fill=True,
+        fill_color="#16a34a",
+        fill_opacity=1.0,
+        tooltip=f"Start connector: {from_id}" if from_id is not None else "Start",
+    ).add_to(m)
+
+    folium.CircleMarker(
+        location=[end_lat, end_lon],
+        radius=8,
+        color="#ffffff",
+        weight=2,
+        fill=True,
+        fill_color="#dc2626",
+        fill_opacity=1.0,
+        tooltip=f"End connector: {to_id}" if to_id is not None else "End",
+    ).add_to(m)
 
     if (not from_id is None and not to_id is None):
         m.save(f"./routes/{region}_{from_id}_{to_id}_route.html")
@@ -113,7 +172,7 @@ def find_undirected_bridges(undir_adj: dict) -> set[tuple]:
 
     return bridges
 
-def findWorstMissedTurn(region: str, superRegion: str=None):
+def generateMissedTurns(region: str, superRegion: str=None):
     # format region to not mess up sql
     # superRegion used to specify, e.g., all the different Washington counties
     region = region.replace(' ', '_')
@@ -166,8 +225,12 @@ def findWorstMissedTurn(region: str, superRegion: str=None):
 
     # transform to adjacency dict for lookup (roughly verbatim from gemini)
     adjDict = defaultdict(list)
+    revAdjDict = defaultdict(list)
     for u, v, max_speed_mps, length_m, road_id in edges:
-        adjDict[u].append((v, max_speed_mps, length_m, road_id))
+        # precompute cost
+        road_cost = length_m / max_speed_mps
+        adjDict[u].append((v, road_cost, road_id))
+        revAdjDict[v].append((u, road_cost, road_id))
 
         out_degree[u] += 1
         in_degree[v] += 1
@@ -183,38 +246,107 @@ def findWorstMissedTurn(region: str, superRegion: str=None):
     if not os.path.exists('./routes'):
         os.mkdir('./routes')
 
-    # init max cost diff: The biggest difference between time taken to take the best road and the second best route
-    maxCostDiff = 0
-    worstMissedTurn = (None, None, None, None)  # from_id, to_id, path, connRoads
+    # create table for detours for this region with their max costs
+    con.execute(f"""
+        CREATE OR REPLACE TABLE worst_turns_{region}
+        (
+            from_id VARCHAR,
+            to_id   VARCHAR,
+            road_id VARCHAR,
+            miss_cost DOUBLE,
+            path VARCHAR[],
+            roads VARCHAR[]
+        )
+    """)
+
+    missedTurns = []
+
+    pre = time.time_ns()
 
     # explore all neighbors.
     for from_id, neighbor_id, max_speed_mps, length_m, road_id in edges:
         if out_degree[from_id] < 2 or in_degree[neighbor_id] < 2:
-            print('No alternate route')
+            # print('No alternate route (Dead end)')
             continue
         
         # check against bridges
         pair = (from_id, neighbor_id) if from_id < neighbor_id else (neighbor_id, from_id)
         if pair in bridges and dirEdgeCount[(from_id, neighbor_id)] == 1:
-            return False
-
-        path, connRoads, cost = astarSB(adjDict, coordsDict, src_id=from_id, dst_id=neighbor_id, avoid_rid=road_id)
-
-        if path is None or connRoads is None or cost is None:
+            # print('No alternate route (Bridge)')
             continue
 
-        print()
+        # path, roads, cost = astarSB(adjDict, coordsDict, src_id=from_id, dst_id=neighbor_id, avoid_rid=road_id)
+        path, roads, cost = bi_AStarSB(adjDict, revAdjDict, coordsDict, src_id=from_id, dst_id=neighbor_id, avoid_rid=road_id)
 
-        costDiff = cost # - (length_m / max_speed_mps)
-        if costDiff > maxCostDiff:
-            maxCostDiff = costDiff
-            worstMissedTurn = (from_id, neighbor_id, path, connRoads)
+        if path is None or roads is None or cost is None:
+            continue
+
+        # print()
+
+        costDiff = cost - (length_m / max_speed_mps)
+        # if costDiff > maxCostDiff:
+        #     maxCostDiff = costDiff
+        #     worstMissedTurn = (from_id, neighbor_id, path, roads)
+
+        # -gemini
+        missedTurns.append((
+            from_id,
+            neighbor_id,
+            road_id,
+            float(costDiff),
+            list(path),
+            list(roads),
+        ))
+
+        if len(missedTurns) >= BATCH_SIZE:
+            flush_turns(con, region, missedTurns)
     
-    createGPDVisual(fetchRouteLine(con, region, worstMissedTurn[2], worstMissedTurn[3]), region, worstMissedTurn[0], worstMissedTurn[1])
-        
+    flush_turns(con, region, missedTurns)
+
+    post = time.time_ns()
+
+    print((post - pre) / 1000000, 'secs')
+    print()
+    
+    # createGPDVisual(fetchRouteLine(con, region, worstMissedTurn[2], worstMissedTurn[3]), region, coords, worstMissedTurn[0], worstMissedTurn[1])
+    
     # path, connRoads = astarSB(adjDict, coordsDict, src_id='4f5ff324-af00-4138-8abf-0ddc23b882ac', dst_id='00787657-d952-404a-b042-aa0d095c5033', avoid_rid='019de1e3-72b4-422a-90dd-929e8b95a2ca')
     # createGPDVisual(fetchRouteLine(con, region, path, connRoads), region)
 
+def exploreMissedTurns(region: str):
+    region = region.replace(' ', '_')
+    
+    con = duckdb.connect('local.ddb')
+    con.execute("""
+        INSTALL spatial; LOAD spatial;
+        INSTALL httpfs;  LOAD httpfs;
+        
+        SET geometry_always_xy = true;
+    """)
+
+    rows = con.execute(f"""
+        SELECT * FROM worst_turns_{region}
+            ORDER BY miss_cost DESC
+    """).fetchall()
+
+    # extract coords for each intersection
+    coords = con.sql(f"""
+        SELECT DISTINCT id, ST_X(geometry), ST_Y(geometry) FROM intersections_{region}
+    """).fetchall()
+
+    it = iter(rows)
+    while not input('Next (q to stop):').startswith('q'):
+        from_id, to_id, road_id, costDiff, path, roads = next(it)
+
+        print(costDiff)
+
+        createGPDVisual(fetchRouteLine(con, region, path, roads), region, coords, from_id, to_id)
+        webbrowser.open( 'file:///' + os.path.join( os.path.abspath('./routes'), f"{region}_{from_id}_{to_id}_route.html") )
+
 
 if __name__ == '__main__':
-    findWorstMissedTurn('Maryland')
+    generateMissedTurns('Texas')
+
+    exploreMissedTurns('Texas')
+
+    

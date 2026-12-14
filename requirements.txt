@@ -8,3 +8,4 @@ pandas
 geopandas
 python-heapq
 shapely
+pyarrow

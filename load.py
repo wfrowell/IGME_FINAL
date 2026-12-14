@@ -1,4 +1,5 @@
 # Loads the OvertureMaps data into a local .ddb file
+import time
 import duckdb
 
 """
@@ -77,7 +78,7 @@ def load(region: str, superRegion: str=None):
                 access_restrictions
             FROM overture.segment
                 WHERE   subtype = 'road'
-                AND     class IN ('motorway', 'primary', 'secondary', 'tertiary', 'trunk', 'unclassified', 'unknown')
+                AND     class IN ('motorway', 'primary', 'secondary', 'tertiary', 'trunk', 'residential', 'unclassified', 'unknown')
                 -- AND     (ST_Length_Spheroid(geometry) > 300 OR class = 'trunk' OR subclass = 'link')
                 AND     bbox.xmin > getvariable('xmin')
                 AND     bbox.ymin > getvariable('ymin')
@@ -92,6 +93,8 @@ def load(region: str, superRegion: str=None):
         CREATE INDEX roads_{region}_geom_idx ON roads_{region} USING RTREE (geometry);
         CREATE INDEX roads_{region}_id_idx ON roads_{region} (id);
     """)
+    
+    print(f'Generated roads_{region}')
 
     # generate intersections / edge table
 
@@ -217,6 +220,10 @@ def load(region: str, superRegion: str=None):
         CREATE INDEX intersections_{region}_geom_idx ON intersections_{region} USING RTREE(geometry);
         CREATE INDEX intersections_{region}_id_idx ON intersections_{region} (id);
     """)
+
+    post = time.time_ns()
+
+    print(f'Generated intersections_{region} in {}')
 
     con.close()
 

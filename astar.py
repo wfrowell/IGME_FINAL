@@ -3,16 +3,18 @@ import shapely
 from collections import defaultdict
 from math import cos, sin, asin, radians, sqrt
 
+INF = float('inf')
+
 class Node:
     def __init__(self):
         self.parent_id = 0
         self.connected_road_id = None      # the road the node was connected from
 
-        self.f = float('inf')
-        self.g = float('inf')
+        self.f = INF
+        self.g = INF
         self.h = 0
 
-def getPath(nodes: dict, dst_id):
+def getPath(nodes: dict, dst_id, reverse=True) -> (list, list):
     path = []
     connRoads = []  # same order as path
     cur_id = dst_id
@@ -25,9 +27,11 @@ def getPath(nodes: dict, dst_id):
         cur_id = nodes[cur_id].parent_id
 
     path.append(cur_id)
-    path.reverse()
 
-    connRoads.reverse()
+    if reverse:
+        path.reverse()
+
+        connRoads.reverse()
 
     return path, connRoads
 
@@ -40,7 +44,8 @@ def printPathTrace(path: list):
 
 # Calculate distance between 2 connectors (A -> B) on map using haversine formula (sphere distance)
 # * 0.995 to adjust for difference between WGS84 and spherical measures
-def calc_haversine(idA, idB, coords):
+# / 29.06 to normalize to time
+def calc_h(idA, idB, coords):
     lonA, latA = map(radians, coords[idA])
     lonB, latB = map(radians, coords[idB])
 
@@ -49,10 +54,10 @@ def calc_haversine(idA, idB, coords):
     
     a = sin(deltaLat / 2) ** 2 + cos(latA) * cos(latB) * ( sin(deltaLon / 2) ** 2 )
 
-    return 0.995 * 6_371_008.8 * 2 * asin(sqrt(a))
+    return 0.995 * 6_371_008.8 * 2 * asin(sqrt(a)) / 29.06
 
 # the SB stands for second-best; this algorithm skips over the best route, which in this case is taking the road from intersections src to dst.
-def astarSB(adjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None):
+def astarSB(adjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None) -> (list, list, float):
     if src_id == dst_id:
         return None
 
@@ -93,7 +98,7 @@ def astarSB(adjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None):
             # THIS IS THE SECOND BEST PART
             if road_id == avoid_rid:
                 continue
-
+            
             if visited.get(neighbor_id) or not coords.get(neighbor_id):
                 continue
 
@@ -114,7 +119,7 @@ def astarSB(adjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None):
 
             # calc costs
             g = nodes[conn_id].g + ( length_m / max_speed_mps )     # time cost
-            h = calc_haversine(neighbor_id, dst_id, coords) / 29.06  # divided by 65mph in m/s to normalize with g value
+            h = calc_h(neighbor_id, dst_id, coords)
             f = g + h
 
             if nodes[neighbor_id].f > f:
@@ -134,5 +139,144 @@ def astarSB(adjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None):
     print('no path found')
     return None, None, None
 
-def bi_AStarSB(adjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None):
-    pass
+# bidirectional A* for second-best route
+def bi_AStarSB(adjDict, revAdjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None) -> (list, list, float):
+    if src_id == dst_id or not coords.get(dst_id) or not coords.get(src_id):
+        # print('Invalid dest')
+        return None, None, None
+        
+    bestPathCost = INF
+    meetNode = None
+
+    # initial h
+    h0 = calc_h(src_id, dst_id, coords)
+
+    # info about nodes; key is id, value is Node
+    # Also functions as visited nodes
+    # front vs back nodes
+    fnodes = defaultdict(Node)
+    fnodes[src_id] = Node()
+    fnodes[src_id].g = 0
+    fnodes[src_id].parent_id = src_id
+
+    bnodes = defaultdict(Node)
+    bnodes[dst_id] = Node()
+    bnodes[dst_id].g = 0
+    bnodes[dst_id].parent_id = dst_id
+
+    # prio queues of visitable intersections (f score, g score, id)
+    src_openConns = []
+    heapq.heappush(src_openConns, (h0, 0.0, src_id))
+
+    dst_openConns = []
+    heapq.heappush(dst_openConns, (h0, 0.0, dst_id))
+
+    # iterate through both, evaluating whichever is cheaper
+    while src_openConns and dst_openConns:
+        fcost = src_openConns[0][0]
+        bcost = dst_openConns[0][0]
+
+        # break on either cost being greater than the best path cost (impossible because the best path is twice as long as either path)
+        if fcost >= bestPathCost or bcost >= bestPathCost:
+            break
+
+        # eval front; else eval back
+        if fcost <= bcost:
+            _, cur_g, cur_id = heapq.heappop(src_openConns)
+            
+            # Check if node is stale; aka we already found a cheaper cost
+            tmp_cur = fnodes.get(cur_id)
+            if tmp_cur is not None and cur_g > tmp_cur.g:
+                continue
+            
+            # get neighbors
+            adj = adjDict.get(cur_id, ())
+
+            # neighbor id is the connector we are currently looking at
+            for neighbor_id, road_cost, road_id in adj:
+                # THIS IS THE SECOND BEST PART
+                if road_id == avoid_rid:
+                    continue
+                if not coords.get(neighbor_id):
+                    continue
+
+                # calc tentative g cost of current node
+                tent_g = cur_g + road_cost
+                
+                # check if current path is better than previous path to neighbor (or inf if none exists yet)
+                tmp_nei = fnodes.get(neighbor_id)
+                if tmp_nei is None or tent_g < tmp_nei.g:
+                    fnodes[neighbor_id].g = tent_g
+                    fnodes[neighbor_id].parent_id = cur_id
+                    fnodes[neighbor_id].connected_road_id = road_id
+
+                    # check if neighbor has been visited by the back search (found meeting point)
+                    if neighbor_id in bnodes:
+                        # ignore h and f because this path is technically complete now, so just add up the g scores
+                        total_g = tent_g + bnodes[neighbor_id].g
+
+                        if total_g < bestPathCost:
+                            bestPathCost = total_g
+                            meetNode = neighbor_id
+
+                    # calc f cost
+                    f = tent_g + calc_h(neighbor_id, dst_id, coords)
+
+                    # instead of only pushing if the new path to the current node beats its old path,
+                    # only push if the new path could beat the best path.
+                    if f < bestPathCost:
+                        heapq.heappush(src_openConns, (f, tent_g, neighbor_id))
+        else:
+            _, cur_g, cur_id = heapq.heappop(dst_openConns)
+
+            # Check if node is stale; aka we already found a cheaper cost
+            tmp_cur = bnodes.get(cur_id)
+            if tmp_cur is not None and cur_g > tmp_cur.g:
+                continue
+
+            adj = revAdjDict.get(cur_id, ())
+
+            # anti-neighbor is a word i just invented to describe the id of a node which has the current node as a neighbor.
+            # aka a backwards neighbor
+            for antiNeighbor_id, road_cost, road_id in adj:
+                # THIS IS THE SECOND BEST PART
+                if road_id == avoid_rid:
+                    continue
+                if not coords.get(antiNeighbor_id):
+                    continue
+
+                tent_g = cur_g + road_cost
+
+                tmp_nei = bnodes.get(antiNeighbor_id)
+                if tmp_nei is None or tent_g < tmp_nei.g:
+                    bnodes[antiNeighbor_id].g = tent_g
+                    bnodes[antiNeighbor_id].parent_id = cur_id  # parent_id is a slight misnomer; technically it's the child node of the path.
+                    bnodes[antiNeighbor_id].connected_road_id = road_id
+                    
+                    # meeting point
+                    if antiNeighbor_id in fnodes:
+                        total_g = fnodes[antiNeighbor_id].g + tent_g
+                        if total_g < bestPathCost:
+                            bestPathCost = total_g
+                            meetNode = antiNeighbor_id
+
+                    f = tent_g + calc_h(src_id, antiNeighbor_id, coords)
+
+                    if f < bestPathCost:
+                        heapq.heappush(dst_openConns, (f, tent_g, antiNeighbor_id))
+
+    if meetNode is None:
+        # print('No path found')
+        return None, None, None
+
+
+    fwdPath, fwdRoads = getPath(fnodes, meetNode)
+    bwdPath, bwdRoads = getPath(bnodes, meetNode, reverse=False)
+
+    fullPath = fwdPath + bwdPath[1:]  # elim duplicate meetnode
+    fullRoads = fwdRoads + bwdRoads
+    
+    # print('Path:')
+    # printPathTrace(fullPath)
+
+    return fullPath, fullRoads, bestPathCost
