@@ -6,6 +6,7 @@ from math import cos, sin, asin, radians, sqrt
 class Node:
     def __init__(self):
         self.parent_id = 0
+        self.connected_road_id = None      # the road the node was connected from
 
         self.f = float('inf')
         self.g = float('inf')
@@ -13,17 +14,22 @@ class Node:
 
 def getPath(nodes: dict, dst_id):
     path = []
+    connRoads = []  # same order as path
     cur_id = dst_id
 
     # only home/src connector has itself as its parent
     while not (nodes[cur_id].parent_id == cur_id):
         path.append(cur_id)
+        connRoads.append(nodes[cur_id].connected_road_id)
+        
         cur_id = nodes[cur_id].parent_id
 
     path.append(cur_id)
     path.reverse()
 
-    return path
+    connRoads.reverse()
+
+    return path, connRoads
 
 def printPathTrace(path: list):
     print("Path: ")
@@ -88,14 +94,15 @@ def astarSB(adjDict, coords, src_id: str, dst_id: str):
 
             if neighbor_id == dst_id:
                 nodes[neighbor_id].parent_id = conn_id
+                nodes[neighbor_id].connected_road_id = road_id
 
                 print('dest found')
                 
-                path = getPath(nodes, dst_id)
+                path, connRoads = getPath(nodes, dst_id)
 
                 printPathTrace(path)
 
-                return path
+                return path, connRoads
 
             # calc costs
             g = nodes[conn_id].g + ( length_m / max_speed_mps ) # time cost
@@ -108,6 +115,7 @@ def astarSB(adjDict, coords, src_id: str, dst_id: str):
                 nodes[neighbor_id].h = h
                 
                 nodes[neighbor_id].parent_id = conn_id
+                nodes[neighbor_id].connected_road_id = road_id
 
                 heapq.heappush(
                     openConns,

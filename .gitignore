@@ -1,3 +1,4 @@
 /.venv
 /local.ddb
 __pycache__/*
+*.html

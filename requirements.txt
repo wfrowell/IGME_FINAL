@@ -1,8 +1,10 @@
 overturemaps
 duckdb>=2.0
 geopandas
-folium
+folium>=0.12
+matplotlib
+mapclassify
 pandas
 geopandas
-heapq
+python-heapq
 shapely
