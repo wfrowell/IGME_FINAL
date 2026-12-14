@@ -52,7 +52,7 @@ def calc_haversine(idA, idB, coords):
     return 0.995 * 6_371_008.8 * 2 * asin(sqrt(a))
 
 # the SB stands for second-best; this algorithm skips over the best route, which in this case is taking the road from intersections src to dst.
-def astarSB(adjDict, coords, src_id: str, dst_id: str):
+def astarSB(adjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None):
     if src_id == dst_id:
         return None
 
@@ -86,6 +86,10 @@ def astarSB(adjDict, coords, src_id: str, dst_id: str):
 
         # neighbor id is the connector we are currently looking at
         for neighbor_id, max_speed_mps, length_m, road_id in adj:
+            # THIS IS THE SECOND BEST PART
+            if road_id == avoid_rid:
+                continue
+
             if visited.get(neighbor_id) or not coords.get(neighbor_id):
                 continue
 
@@ -124,4 +128,4 @@ def astarSB(adjDict, coords, src_id: str, dst_id: str):
     
     # tracePath(nodes, dst_id)
     print('no path found')
-    return None
+    return None, None

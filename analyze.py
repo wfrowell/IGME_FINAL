@@ -107,10 +107,11 @@ def findWorstMissedTurn(region: str):
     for from_id, neighbor_id, max_speed_mps, length_m, road_id in edges:
         adjDict[from_id].append((neighbor_id, max_speed_mps, length_m, road_id))
 
-    path, connRoads = astarSB(adjDict, coordsDict, src_id='ea0aafb0-e1f9-46cd-b2e6-70da7b7f941d', dst_id='8e74b72e-62ef-450e-ac4e-858258d6103e')
+    path, connRoads = astarSB(adjDict, coordsDict, src_id='4f5ff324-af00-4138-8abf-0ddc23b882ac', dst_id='00787657-d952-404a-b042-aa0d095c5033', avoid_rid='019de1e3-72b4-422a-90dd-929e8b95a2ca')
 
-    if path is None:
+    if path is None or connRoads is None:
         return
+
     
     createGPDVisual(fetchRouteLine(con, region, path, connRoads), region)
 
