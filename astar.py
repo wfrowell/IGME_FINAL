@@ -133,3 +133,6 @@ def astarSB(adjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None):
     # tracePath(nodes, dst_id)
     print('no path found')
     return None, None, None
+
+def bi_AStarSB(adjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None):
+    pass

@@ -3,7 +3,7 @@ import duckdb
 import os
 from load import *
 from astar import *
-from collections import defaultdict
+from collections import defaultdict, Counter
 from shapely.geometry import LineString
 
 # -gemini; turns the list of cids into a geopandas path
@@ -73,6 +73,46 @@ def createGPDVisual(routeLine: LineString, region: str, from_id: str=None, to_id
     else:
         m.save(f"./routes/{region}_route.html")
 
+# shamefully gemini-generated
+def find_undirected_bridges(undir_adj: dict) -> set[tuple]:
+    """Iterative Tarjan's bridge-finding algorithm on a simple undirected graph."""
+    disc = {} # first time nodes are visited in DFS traversal
+    low = {} # 
+    bridges = set()
+    timer = 0
+
+    for start in undir_adj:
+        if start in disc:
+            continue
+
+        disc[start] = low[start] = timer
+        timer += 1
+        # Stack frame: (node, parent, iterator over neighbors)
+        stack = [(start, None, iter(undir_adj[start]))]
+
+        while stack:
+            u, parent, it = stack[-1]
+            try:
+                v = next(it)
+                if v == parent:
+                    continue
+                if v in disc:
+                    if disc[v] < low[u]:
+                        low[u] = disc[v]
+                else:
+                    disc[v] = low[v] = timer
+                    timer += 1
+                    stack.append((v, u, iter(undir_adj[v])))
+            except StopIteration:
+                stack.pop()
+                if parent is not None:
+                    if low[u] < low[parent]:
+                        low[parent] = low[u]
+                    if low[u] > disc[parent]:
+                        bridges.add((parent, u) if parent < u else (u, parent))
+
+    return bridges
+
 def findWorstMissedTurn(region: str, superRegion: str=None):
     # format region to not mess up sql
     # superRegion used to specify, e.g., all the different Washington counties
@@ -117,15 +157,27 @@ def findWorstMissedTurn(region: str, superRegion: str=None):
     """).fetchall()
 
     # keep track of in/out degrees for dead end trimming
-    out_degree = {cid: 0 for cid, _, _ in coords}
-    in_degree = {cid: 0 for _, cid, _, _, _ in edges}
+    out_degree = Counter()
+    in_degree = Counter()
+
+    # keep undirected adjacency dict and directed edge counter for tarjan's bridge filtering (huge optimization)
+    undirAdjDict = defaultdict(set)
+    dirEdgeCount = Counter()
 
     # transform to adjacency dict for lookup (roughly verbatim from gemini)
     adjDict = defaultdict(list)
-    for from_id, neighbor_id, max_speed_mps, length_m, road_id in edges:
-        adjDict[from_id].append((neighbor_id, max_speed_mps, length_m, road_id))
-        out_degree[from_id] += 1
-        in_degree[neighbor_id] += 1
+    for u, v, max_speed_mps, length_m, road_id in edges:
+        adjDict[u].append((v, max_speed_mps, length_m, road_id))
+
+        out_degree[u] += 1
+        in_degree[v] += 1
+        dirEdgeCount[(u, v)] += 1
+
+        if u != v:
+            undirAdjDict[u].add(v)
+            undirAdjDict[v].add(u)
+
+    bridges = find_undirected_bridges(undirAdjDict)
 
     # create folder for routes HTML
     if not os.path.exists('./routes'):
@@ -140,6 +192,11 @@ def findWorstMissedTurn(region: str, superRegion: str=None):
         if out_degree[from_id] < 2 or in_degree[neighbor_id] < 2:
             print('No alternate route')
             continue
+        
+        # check against bridges
+        pair = (from_id, neighbor_id) if from_id < neighbor_id else (neighbor_id, from_id)
+        if pair in bridges and dirEdgeCount[(from_id, neighbor_id)] == 1:
+            return False
 
         path, connRoads, cost = astarSB(adjDict, coordsDict, src_id=from_id, dst_id=neighbor_id, avoid_rid=road_id)
 
