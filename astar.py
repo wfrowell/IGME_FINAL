@@ -56,6 +56,10 @@ def astarSB(adjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None):
     if src_id == dst_id:
         return None
 
+    if not coords.get(dst_id):
+        print('Invalid dest')
+        return None, None, None
+
     # bool dict of visited IDs. Will not initially include the source ID in case a loopback is the best route.
     visited = defaultdict()
 
@@ -106,7 +110,7 @@ def astarSB(adjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None):
 
                 printPathTrace(path)
 
-                return path, connRoads
+                return path, connRoads, nodes[neighbor_id].g
 
             # calc costs
             g = nodes[conn_id].g + ( length_m / max_speed_mps )     # time cost
@@ -128,4 +132,4 @@ def astarSB(adjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None):
     
     # tracePath(nodes, dst_id)
     print('no path found')
-    return None, None
+    return None, None, None

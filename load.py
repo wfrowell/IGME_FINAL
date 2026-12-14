@@ -2,9 +2,9 @@
 import duckdb
 
 """
-    - Only works with countries and regions/states
+    - Can only have one region with the same name loaded at a time (whatever who cares)
 """
-def load(region: str):
+def load(region: str, superRegion: str=None):
     con = duckdb.connect("local.ddb")
 
     # load extensions/setup
@@ -17,13 +17,28 @@ def load(region: str):
     """)
 
     # get division
-    division_id, = con.sql(f"""
-        SELECT id FROM overture.division
-            WHERE names.primary = '{region}'
-            AND (subtype = 'region' OR subtype = 'country')
-            LIMIT 1
-    """).materialize().fetchall()[0]
+    if superRegion is None:
+        division_id, = con.sql(f"""
+            SELECT id FROM overture.division
+                WHERE names.primary = '{region.replace('_', ' ')}'
+                AND (subtype = 'region' OR subtype = 'country')
+                LIMIT 1
+        """).materialize().fetchall()[0]
+    else:
+        parent_division_id, = con.sql(f"""
+            SELECT id FROM overture.division
+                WHERE names.primary = '{superRegion.replace('_', ' ')}'
+                AND (subtype = 'region' OR subtype = 'country')
+                LIMIT 1
+        """).materialize().fetchall()[0]
 
+        division_id, = con.sql(f"""
+            SELECT id FROM overture.division
+                WHERE names.primary = '{region.replace('_', ' ')}'
+                AND   parent_division_id = '{parent_division_id}'
+                LIMIT 1
+        """).materialize().fetchall()[0]
+    
     print(division_id)
 
     # create bounds

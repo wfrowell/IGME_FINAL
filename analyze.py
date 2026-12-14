@@ -1,5 +1,6 @@
 import geopandas as gpd
 import duckdb
+import os
 from load import *
 from astar import *
 from collections import defaultdict
@@ -60,16 +61,26 @@ def fetchRouteLine(con: duckdb.DuckDBPyConnection, region: str, connector_path: 
 
     return LineString(coords)
 
-def createGPDVisual(routeLine: LineString, region: str):
+def createGPDVisual(routeLine: LineString, region: str, from_id: str=None, to_id: str=None):
     m = gpd.GeoSeries([routeLine], crs="EPSG:4326").explore(
         color="#2563eb",
         style_kwds={"weight": 5},
         tiles='Esri.WorldStreetMap'
     )
-    m.save(f"{region}_route.html")
 
-def findWorstMissedTurn(region: str):
-    con = duckdb.connect('local.ddb') 
+    if (not from_id is None and not to_id is None):
+        m.save(f"./routes/{region}_{from_id}_{to_id}_route.html")
+    else:
+        m.save(f"./routes/{region}_route.html")
+
+def findWorstMissedTurn(region: str, superRegion: str=None):
+    # format region to not mess up sql
+    # superRegion used to specify, e.g., all the different Washington counties
+    region = region.replace(' ', '_')
+    if superRegion is not None: 
+        superRegion = superRegion.replace(' ', '_')
+
+    con = duckdb.connect('local.ddb')
 
     con.execute("""
         INSTALL spatial; LOAD spatial;
@@ -79,14 +90,17 @@ def findWorstMissedTurn(region: str):
     """)
 
     # make sure data is loaded
-    isDataLoaded = con.sql(f"""
-        SELECT EXISTS (SELECT 1 FROM intersections_{region})
-    """).materialize().fetchall()[0]
+    try:
+        isDataLoaded = con.sql(f"""
+            SELECT EXISTS (SELECT 1 FROM intersections_{region})
+        """).materialize().fetchall()[0]
 
-    print('loaded:', isDataLoaded)
+        print('loaded:', isDataLoaded)
 
-    if not isDataLoaded:
-        load(region)
+        if not isDataLoaded:
+            load(region, superRegion=superRegion)
+    except:
+        load(region, superRegion=superRegion)
 
     # extract coords for each intersection
     coords = con.sql(f"""
@@ -102,18 +116,47 @@ def findWorstMissedTurn(region: str):
             WHERE neighbor_id IS NOT NULL
     """).fetchall()
 
+    # keep track of in/out degrees for dead end trimming
+    out_degree = {cid: 0 for cid, _, _ in coords}
+    in_degree = {cid: 0 for _, cid, _, _, _ in edges}
+
     # transform to adjacency dict for lookup (roughly verbatim from gemini)
     adjDict = defaultdict(list)
     for from_id, neighbor_id, max_speed_mps, length_m, road_id in edges:
         adjDict[from_id].append((neighbor_id, max_speed_mps, length_m, road_id))
+        out_degree[from_id] += 1
+        in_degree[neighbor_id] += 1
 
-    path, connRoads = astarSB(adjDict, coordsDict, src_id='4f5ff324-af00-4138-8abf-0ddc23b882ac', dst_id='00787657-d952-404a-b042-aa0d095c5033', avoid_rid='019de1e3-72b4-422a-90dd-929e8b95a2ca')
+    # create folder for routes HTML
+    if not os.path.exists('./routes'):
+        os.mkdir('./routes')
 
-    if path is None or connRoads is None:
-        return
+    # init max cost diff: The biggest difference between time taken to take the best road and the second best route
+    maxCostDiff = 0
+    worstMissedTurn = (None, None, None, None)  # from_id, to_id, path, connRoads
 
+    # explore all neighbors.
+    for from_id, neighbor_id, max_speed_mps, length_m, road_id in edges:
+        if out_degree[from_id] < 2 or in_degree[neighbor_id] < 2:
+            print('No alternate route')
+            continue
+
+        path, connRoads, cost = astarSB(adjDict, coordsDict, src_id=from_id, dst_id=neighbor_id, avoid_rid=road_id)
+
+        if path is None or connRoads is None or cost is None:
+            continue
+
+        print()
+
+        costDiff = cost # - (length_m / max_speed_mps)
+        if costDiff > maxCostDiff:
+            maxCostDiff = costDiff
+            worstMissedTurn = (from_id, neighbor_id, path, connRoads)
     
-    createGPDVisual(fetchRouteLine(con, region, path, connRoads), region)
+    createGPDVisual(fetchRouteLine(con, region, worstMissedTurn[2], worstMissedTurn[3]), region, worstMissedTurn[0], worstMissedTurn[1])
+        
+    # path, connRoads = astarSB(adjDict, coordsDict, src_id='4f5ff324-af00-4138-8abf-0ddc23b882ac', dst_id='00787657-d952-404a-b042-aa0d095c5033', avoid_rid='019de1e3-72b4-422a-90dd-929e8b95a2ca')
+    # createGPDVisual(fetchRouteLine(con, region, path, connRoads), region)
 
 
 if __name__ == '__main__':
