@@ -211,7 +211,7 @@ def generateMissedTurns(region: str, superRegion: str=None):
 
     # extract intersection-neighbor pairs
     edges = con.sql(f"""
-        SELECT id AS from_id, neighbor_id, max_speed_mps, length_m, connecting_road_id AS road_id FROM intersections_{region}
+        SELECT id AS from_id, neighbor_id, max_speed_mps, length_m, connecting_road_id AS road_id, class AS road_class FROM intersections_{region}
             WHERE neighbor_id IS NOT NULL
     """).fetchall()
 
@@ -226,7 +226,7 @@ def generateMissedTurns(region: str, superRegion: str=None):
     # transform to adjacency dict for lookup (roughly verbatim from gemini)
     adjDict = defaultdict(list)
     revAdjDict = defaultdict(list)
-    for u, v, max_speed_mps, length_m, road_id in edges:
+    for u, v, max_speed_mps, length_m, road_id, _ in edges:
         # precompute cost
         road_cost = length_m / max_speed_mps
         adjDict[u].append((v, road_cost, road_id))
@@ -264,7 +264,12 @@ def generateMissedTurns(region: str, superRegion: str=None):
     pre = time.time_ns()
 
     # explore all neighbors.
-    for from_id, neighbor_id, max_speed_mps, length_m, road_id in edges:
+    for from_id, neighbor_id, max_speed_mps, length_m, road_id, road_class in edges:
+        # ignore missed turns on residential roads because they're exceedingly unlikely to be the worst detour
+        # (they're in there so we can route through them though)
+        if road_class == 'residential':
+            continue
+
         if out_degree[from_id] < 2 or in_degree[neighbor_id] < 2:
             # print('No alternate route (Dead end)')
             continue
@@ -303,7 +308,7 @@ def generateMissedTurns(region: str, superRegion: str=None):
     
     post = time.time_ns()
 
-    print(f'Completed A* detour exploration of {region} in {(post - pre) / 1000000} s')
+    print(f'Completed A* detour exploration of {region} in {(post - pre) / 1_000_000_000} s')
     print()
 
     flush_turns(con, region, missedTurns)

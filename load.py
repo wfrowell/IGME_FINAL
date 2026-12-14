@@ -98,7 +98,7 @@ def load(region: str, superRegion: str=None):
 
     post = time.time_ns()
 
-    print(f'Generated roads_{region} in {(post - pre) / 1_000_000} s')
+    print(f'Generated roads_{region} in {(post - pre) / 1_000_000_000} s')
 
     # generate intersections / edge table
 
@@ -188,6 +188,7 @@ def load(region: str, superRegion: str=None):
             c.id,
             c.bbox,
             c.geometry,
+            e.class,
             e.r_id AS connecting_road_id,
             e.access,
             e.length_m,                             -- in meters
@@ -229,9 +230,9 @@ def load(region: str, superRegion: str=None):
 
     post = time.time_ns()
 
-    print(f'Generated intersections_{region} in {(post - pre) / 1_000_000} s')
+    print(f'Generated intersections_{region} in {(post - pre) / 1_000_000_000} s')
 
     con.close()
 
 if __name__ == '__main__':
-    load('Maryland')
+    load('Texas')
