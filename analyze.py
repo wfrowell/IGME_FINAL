@@ -111,7 +111,7 @@ def findWorstMissedTurn(region: str):
 
     if path is None:
         return
-
+    
     createGPDVisual(fetchRouteLine(con, region, path, connRoads), region)
 
 

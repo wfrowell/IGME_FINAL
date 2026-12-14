@@ -105,8 +105,8 @@ def astarSB(adjDict, coords, src_id: str, dst_id: str):
                 return path, connRoads
 
             # calc costs
-            g = nodes[conn_id].g + ( length_m / max_speed_mps ) # time cost
-            h = calc_haversine(neighbor_id, dst_id, coords)
+            g = nodes[conn_id].g + ( length_m / max_speed_mps )     # time cost
+            h = calc_haversine(neighbor_id, dst_id, coords) / 29.06  # divided by 65mph in m/s to normalize with g value
             f = g + h
 
             if nodes[neighbor_id].f > f:
