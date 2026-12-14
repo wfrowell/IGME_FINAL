@@ -62,6 +62,8 @@ def load(region: str, superRegion: str=None):
         SET variable ymax = (SELECT bbox.ymax FROM {region}_bounds LIMIT 1);
     """)
 
+    pre = time.time_ns()
+
     # generate roads
     con.execute(f"""
         CREATE OR REPLACE TABLE roads_{region} AS
@@ -93,10 +95,14 @@ def load(region: str, superRegion: str=None):
         CREATE INDEX roads_{region}_geom_idx ON roads_{region} USING RTREE (geometry);
         CREATE INDEX roads_{region}_id_idx ON roads_{region} (id);
     """)
-    
-    print(f'Generated roads_{region}')
+
+    post = time.time_ns()
+
+    print(f'Generated roads_{region} in {(post - pre) / 1_000_000} s')
 
     # generate intersections / edge table
+
+    pre = time.time_ns()
 
     con.execute(f"""
         CREATE OR REPLACE TABLE intersections_{region} AS
@@ -223,7 +229,7 @@ def load(region: str, superRegion: str=None):
 
     post = time.time_ns()
 
-    print(f'Generated intersections_{region} in {}')
+    print(f'Generated intersections_{region} in {(post - pre) / 1_000_000} s')
 
     con.close()
 

@@ -301,12 +301,12 @@ def generateMissedTurns(region: str, superRegion: str=None):
         if len(missedTurns) >= BATCH_SIZE:
             flush_turns(con, region, missedTurns)
     
-    flush_turns(con, region, missedTurns)
-
     post = time.time_ns()
 
-    print((post - pre) / 1000000, 'secs')
+    print(f'Completed A* detour exploration of {region} in {(post - pre) / 1000000} s')
     print()
+
+    flush_turns(con, region, missedTurns)
     
     # createGPDVisual(fetchRouteLine(con, region, worstMissedTurn[2], worstMissedTurn[3]), region, coords, worstMissedTurn[0], worstMissedTurn[1])
     
