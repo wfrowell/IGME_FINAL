@@ -4,7 +4,6 @@ from collections import defaultdict
 from math import cos, sin, asin, radians, sqrt
 
 INF = float('inf')
-MAX_COST = float(1200)  # max cost cutoff to defer check
 
 class Node:
     def __init__(self):
@@ -45,7 +44,7 @@ def printPathTrace(path: list):
 
 # Calculate distance between 2 connectors (A -> B) on map using haversine formula (sphere distance)
 # * 0.995 to adjust for difference between WGS84 and spherical measures
-# / 31.3 to normalize to time
+# / 40.0 to normalize to time and ensure "admissability"
 def calc_h(idA, idB, coords):
     lonA, latA = map(radians, coords[idA])
     lonB, latB = map(radians, coords[idB])
@@ -55,7 +54,7 @@ def calc_h(idA, idB, coords):
     
     a = sin(deltaLat / 2) ** 2 + cos(latA) * cos(latB) * ( sin(deltaLon / 2) ** 2 )
 
-    return 0.995 * 6_371_008.8 * 2 * asin(sqrt(a)) / 31.3
+    return 0.995 * 6_371_008.8 * 2 * asin(sqrt(a)) / 40.0
 
 # DO NOT USE
 # the SB stands for second-best; this algorithm skips over the best route, which in this case is taking the road from intersections src to dst.
@@ -143,7 +142,7 @@ def astarSB(adjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None) -> (
     return None, None, None
 
 # bidirectional A* for second-best route
-def bi_AStarSB(adjDict, revAdjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None) -> (list, list, float):
+def bi_AStarSB(adjDict, revAdjDict, coords, borderNodes: set, src_id: str, dst_id: str, avoid_rid: str=None, max_cost: float=None) -> (list, list, float):
     if src_id == dst_id or not coords.get(dst_id) or not coords.get(src_id):
         # print('Invalid dest')
         return 'UNREACHABLE', False, None, None, None
@@ -189,19 +188,16 @@ def bi_AStarSB(adjDict, revAdjDict, coords, src_id: str, dst_id: str, avoid_rid:
         fcost = src_openConns[0][0]
         bcost = dst_openConns[0][0]
 
+        # get lower bound of best possible path
+        lowerBound = max(fcost, bcost)
+
         # break on either cost being greater than the best path cost (impossible because the best path is twice as long as either path)
         # or the lower bound exceeds direct_cost + max_detour_sec
-        if fcost >= bestPathCost or bcost >= bestPathCost:
-            break
-
-        # get lower bound of best possible path
-        lowerBound = max(src_openConns[0][0], dst_openConns[0][0])
-
         if lowerBound >= bestPathCost:
             break
-        
+
         # defer on exceedingly long paths
-        if lowerBound > MAX_COST:
+        if max_cost is not None and lowerBound > max_cost:
             return 'DEFERRED', touchedBorder, None, None, bestPathCost
 
         # eval front; else eval back
@@ -219,8 +215,10 @@ def bi_AStarSB(adjDict, revAdjDict, coords, src_id: str, dst_id: str, avoid_rid:
                     continue
 
                 # Defer paths that exit coords
-                if not coords.get(neighbor_id):
+                if neighbor_id in borderNodes:
                     touchedBorder = True
+
+                if neighbor_id not in coords:
                     continue
 
                 # calc tentative g cost of current node
@@ -252,11 +250,6 @@ def bi_AStarSB(adjDict, revAdjDict, coords, src_id: str, dst_id: str, avoid_rid:
         else:
             _, cur_g, cur_id = heapq.heappop(dst_openConns)
 
-            # Check if node is stale; aka we already found a cheaper cost
-            tmp_cur = bnodes.get(cur_id)
-            if tmp_cur is not None and cur_g > tmp_cur.g:
-                continue
-
             adj = revAdjDict.get(cur_id, ())
 
             # anti-neighbor is a word i just invented to describe the id of a node which has the current node as a neighbor.
@@ -265,8 +258,11 @@ def bi_AStarSB(adjDict, revAdjDict, coords, src_id: str, dst_id: str, avoid_rid:
                 # THIS IS THE SECOND BEST PART
                 if road_id == avoid_rid:
                     continue
-                if not coords.get(antiNeighbor_id):
+                # Defer paths that exit coords
+                if antiNeighbor_id in borderNodes:
                     touchedBorder = True
+
+                if antiNeighbor_id not in coords:
                     continue
 
                 tent_g = cur_g + road_cost

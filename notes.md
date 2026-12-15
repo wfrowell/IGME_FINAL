@@ -19,7 +19,7 @@
 - US:
     - Road generation: 15 mins 15 secs
     - Intersection generation: 33 mins 48 secs
-    - A* SB search: 
+    - A* SB search: ~3 hrs
 - Maryland:
     - Road generation:
     - Intersection generation:
@@ -28,3 +28,17 @@
     - Road generation:
     - Intersection generation:
     - A* SB search:
+
+POST-PATCHING
+- US:
+    - Road generation: 12 mins 18 secs
+    - Intersection generation: 47 mins 13 secs
+    - A* SB search: 
+- Maryland:
+    - Road generation: 24.46 secs
+    - Intersection generation: 13.686 secs
+    - A* SB search: 152.4 + 25.1 secs
+- Texas: 
+    - Road generation: 67.29 secs
+    - Intersection generation: 76 secs
+    - A* SB search: 435 + 71 secs

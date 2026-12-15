@@ -11,7 +11,7 @@ MAX_SPEED_MPS_CAP = 40.0
 def attach_overture_bbox(con, region: str='United_States', superRegion: str=None, bbox=CONUS_BBOX, collections=("segment", "connector")):
     release = con.execute(
         "SELECT latest FROM 'https://stac.overturemaps.org/catalog.json'"
-    ).fetchone()[0]
+    ).fetchall()[0][0]
 
     print('rel:', release)
     
@@ -355,7 +355,6 @@ def load(region: str, superRegion: str=None):
             ) AS c 
             ON c.id = e.from_connector_id
         ORDER BY 
-        floor(lon / 5), lat,
         ST_Hilbert(
             c.geometry,
             ST_Extent(ST_MakeEnvelope( getvariable('xmin'), getvariable('ymin'), getvariable('xmax'), getvariable('ymax') ))
@@ -372,4 +371,4 @@ def load(region: str, superRegion: str=None):
     con.close()
 
 if __name__ == '__main__':
-    load('United States')
+    load('Texas')
