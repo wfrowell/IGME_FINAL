@@ -1,4 +1,4 @@
-Realizations:
+## Realizations:
 - There are no connectors at division borders, so segments can continue straight through
 - Any segment less than at least 300m is likely skippable
     - not true because of exits/ramps
@@ -13,3 +13,18 @@ Realizations:
         - i.e. is not a 1 when the road it connects to is denied backwards
     - I would have to sort of recursively select until I find a valid intersection? this may be something to do in python
 - Within A*, there is definitely still the possibility of dead ends being calculated, but it's fine to calculate those because it should end up being a loop. At this point, that and other such edge cases should simply be excluded from results during post-analysis.
+
+
+## Times (seconds)
+- US:
+    - Road generation:
+    - Intersection generation:
+    - A* SB search: 
+- Maryland:
+    - Road generation:
+    - Intersection generation:
+    - A* SB search: 
+- Texas: 
+    - Road generation:
+    - Intersection generation:
+    - A* SB search:

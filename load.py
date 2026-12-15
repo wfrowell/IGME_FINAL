@@ -2,55 +2,107 @@
 import time
 import duckdb
 
+CONUS_BBOX = (-125.0, 24.4, -66.9, 49.4)  # (xmin, ymin, xmax, ymax)
+# -partially gemini; limits the HTTP requests by filtering to only the bounds of the region and the necessary schemas
+def attach_overture_bbox(con, region: str='United_States', superRegion: str=None, bbox=CONUS_BBOX, collections=("segment", "connector")):
+    release = con.execute(
+        "SELECT latest FROM 'https://stac.overturemaps.org/catalog.json'"
+    ).fetchone()[0]
+
+    print('rel:', release)
+    
+    if bbox is None:
+        # get division
+        if superRegion is None:
+            division_id, = con.execute(f"""
+                SELECT id FROM read_parquet('s3://overturemaps-us-west-2/release/{release}/theme=divisions/type=division/*', filename=true, hive_partitioning=1) AS pq
+                    WHERE pq."names".primary = ?
+                    AND (subtype = 'region' OR subtype = 'country')
+                    LIMIT 1
+            """, [region.replace('_', ' ')] ).fetchall()[0]
+        else:
+            parent_division_id, = con.execute(f"""
+                SELECT id FROM read_parquet('s3://overturemaps-us-west-2/release/{release}/theme=divisions/type=division/*', filename=true, hive_partitioning=1) AS pq
+                    WHERE pq."names".primary = ?
+                    AND (subtype = 'region' OR subtype = 'country')
+                    LIMIT 1
+            """, [superRegion.replace('_', ' ')] ).fetchall()[0]
+
+            division_id, = con.execute(f"""
+                SELECT id FROM read_parquet('s3://overturemaps-us-west-2/release/{release}/theme=divisions/type=division/*', filename=true, hive_partitioning=1) AS pq
+                    WHERE pq."names".primary = ?
+                    AND   (parent_division_id IS NULL OR parent_division_id = '{parent_division_id}')
+                    LIMIT 1
+            """, [region.replace('_', ' ')] ).fetchall()[0]
+        
+        if division_id is None:
+            print(f'Failed to get division {region}')
+            return
+
+        print(division_id)
+
+        # create bounds
+        con.execute(f"""
+            CREATE OR REPLACE TABLE {region}_bounds AS (
+                SELECT  division_id, names.primary, geometry, bbox
+                FROM    read_parquet('s3://overturemaps-us-west-2/release/{release}/theme=divisions/type=division_area/*')
+                WHERE   division_id = '{division_id}'
+                AND     is_land = true
+            );
+        """)
+
+        xmin, ymin, xmax, ymax = con.execute(f"""
+            SELECT bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax FROM {region}_bounds
+                LIMIT 1
+        """).fetchall()[0]
+    else:
+        xmin, ymin, xmax, ymax = bbox
+
+    rows = con.execute(f"""
+        SELECT collection, list(assets.aws.href) AS files
+        FROM read_parquet('https://stac.overturemaps.org/{release}/collections.parquet')
+        WHERE collection IN {tuple(collections) if len(collections) > 1 else f"('{collections[0]}')"}
+          AND bbox.xmin <= ?::DOUBLE AND bbox.xmax >= ?::DOUBLE
+          AND bbox.ymin <= ?::DOUBLE AND bbox.ymax >= ?::DOUBLE
+        GROUP BY collection
+    """, [xmax, xmin, ymax, ymin]).fetchall()
+
+    # Attach once; subsequent calls just overwrite the views for a new bbox
+    attached = {r[0] for r in con.execute("SELECT database_name FROM duckdb_databases()").fetchall()}
+    if "overture" not in attached:
+        con.execute("ATTACH ':memory:' AS overture")
+
+    for collection, files in rows:
+        urls_sql = ", ".join(f"'{u}'" for u in files)
+        con.execute(f"""
+            CREATE OR REPLACE VIEW overture.{collection} AS
+            SELECT * FROM read_parquet([{urls_sql}])
+        """)
+
+    print('Saved overture parquets')
+
 """
     - Can only have one region with the same name loaded at a time (whatever who cares)
 """
 def load(region: str, superRegion: str=None):
+    region = region.replace(' ', '_')
+    if superRegion is not None: 
+        superRegion = superRegion.replace(' ', '_')
+
     con = duckdb.connect("local.ddb")
 
     # load extensions/setup
     con.execute("""
         INSTALL spatial; LOAD spatial;
         INSTALL httpfs;  LOAD httpfs;
-        ATTACH 'https://stac.overturemaps.org/latest.ddb' AS overture (READ_ONLY);
-
+        
         SET geometry_always_xy = true;
     """)
 
-    # get division
-    if superRegion is None:
-        division_id, = con.sql(f"""
-            SELECT id FROM overture.division
-                WHERE names.primary = '{region.replace('_', ' ')}'
-                AND (subtype = 'region' OR subtype = 'country')
-                LIMIT 1
-        """).materialize().fetchall()[0]
+    if region == 'United_States':
+        attach_overture_bbox(con)
     else:
-        parent_division_id, = con.sql(f"""
-            SELECT id FROM overture.division
-                WHERE names.primary = '{superRegion.replace('_', ' ')}'
-                AND (subtype = 'region' OR subtype = 'country')
-                LIMIT 1
-        """).materialize().fetchall()[0]
-
-        division_id, = con.sql(f"""
-            SELECT id FROM overture.division
-                WHERE names.primary = '{region.replace('_', ' ')}'
-                AND   parent_division_id = '{parent_division_id}'
-                LIMIT 1
-        """).materialize().fetchall()[0]
-    
-    print(division_id)
-
-    # create bounds
-    con.execute(f"""
-        CREATE OR REPLACE TABLE {region}_bounds AS (
-            SELECT  division_id, names.primary, geometry, bbox
-            FROM    overture.division_area
-            WHERE   division_id = '{division_id}'
-            AND     is_land = true
-        );
-    """)
+        attach_overture_bbox(con, region, superRegion, bbox=None)
 
     # get region geometry
     con.execute(f"""
@@ -79,13 +131,13 @@ def load(region: str, superRegion: str=None):
                 speed_limits,
                 access_restrictions
             FROM overture.segment
-                WHERE   subtype = 'road'
-                AND     class IN ('motorway', 'primary', 'secondary', 'tertiary', 'trunk', 'residential', 'unclassified', 'unknown')
-                -- AND     (ST_Length_Spheroid(geometry) > 300 OR class = 'trunk' OR subclass = 'link')
-                AND     bbox.xmin > getvariable('xmin')
+              WHERE     bbox.xmin > getvariable('xmin')
                 AND     bbox.ymin > getvariable('ymin')
                 AND     bbox.xmax < getvariable('xmax')
                 AND     bbox.ymax < getvariable('ymax')
+                AND     subtype = 'road'
+                AND     class IN ('motorway', 'primary', 'secondary', 'tertiary', 'trunk', 'residential', 'unclassified', 'unknown')
+                -- AND     (ST_Length_Spheroid(geometry) > 300 OR class = 'trunk' OR subclass = 'link')
                 AND     ST_Intersects(geometry, getvariable('boundary'))
             ORDER BY ST_Hilbert(
                 geometry,
@@ -235,4 +287,4 @@ def load(region: str, superRegion: str=None):
     con.close()
 
 if __name__ == '__main__':
-    load('Texas')
+    load('United States')
