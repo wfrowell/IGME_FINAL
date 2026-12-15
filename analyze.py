@@ -13,7 +13,7 @@ from collections import defaultdict, Counter
 
 # -gemini; 
 COLUMNS = ["from_id", "to_id", "road_id", "miss_cost", "path", "roads"]
-BATCH_SIZE = 10000
+BATCH_SIZE = 10_000
 def flush_turns(con, region, buffer):
     if not buffer:
         return
@@ -82,7 +82,7 @@ def fetchRouteLine(con: duckdb.DuckDBPyConnection, region: str, connector_path: 
 
     return route_gdf
 
-def createGPDVisual(routeLine: gpd.GeoDataFrame, region: str, coords, from_id: str=None, to_id: str=None):
+def createGPDVisual(routeLine: gpd.GeoDataFrame, region: str, fromCoords, toCoords, from_id: str=None, to_id: str=None):
     m = routeLine.explore(
         color="#2563eb",
         style_kwds={"weight": 5},
@@ -94,16 +94,8 @@ def createGPDVisual(routeLine: gpd.GeoDataFrame, region: str, coords, from_id: s
     # 3. Resolve start/end coordinates
     # Prefer `coords` dict if available (immune to un-reversed segment endpoints).
     # Swap unpacking if your `coords` dict stores (lat, lon) instead of (lon, lat).
-    start_lon, start_lat = (
-        coords[from_id]
-        if from_id is not None and from_id in coords
-        else routeLine.geometry.iloc[0].coords[0]
-    )
-    end_lon, end_lat = (
-        coords[to_id]
-        if to_id is not None and to_id in coords
-        else routeLine.geometry.iloc[-1].coords[-1]
-    )
+    start_lon, start_lat = fromCoords
+    end_lon, end_lat = toCoords
 
     # 4. Highlight start (green) and end (red) connectors
     # Note: Folium expects [lat, lon], opposite of Shapely's (lon, lat)
@@ -174,17 +166,17 @@ def find_undirected_bridges(undir_adj: dict) -> set[tuple]:
 
     return bridges
 
-# buffers the US into 64 smaller boxes to check individually
-def bufferUS(con):
+# buffers the US into div^2 smaller boxes to check individually
+def bufferUS(con, div=8):
     bbox = con.execute(f"""
         SELECT bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax FROM United_States_bounds
             LIMIT 1
     """).fetchall()[0]
 
-    xmin, ymin, xmax, ymax = int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3])
+    xmin, ymin, xmax, ymax = bbox[0], bbox[1], bbox[2], bbox[3]
 
-    xinc = int((xmax - xmin) / 8)
-    yinc = int((ymax - ymin) / 8)
+    xinc = (xmax - xmin) / div
+    yinc = (ymax - ymin) / div
 
     # (xmax, xmin, ymax, ymin)
     gridPairBoxes = [ ( (x + xinc, x, y + yinc, y), buffer_bbox_km((x + xinc, x, y + yinc, y)) ) for x in range(xmin, xmax - 1, xinc) for y in range(ymin, ymax - 1, yinc)]
@@ -249,10 +241,8 @@ def generateMissedTurns(region: str, superRegion: str=None):
     missedTurns = []
     deferredEdges = []
 
-    
     # progress bar info; taken from database manually
     totalEdges = 46_883_150
-
 
     # different stuff for US specifically i dont have time to make this unanimous
     if region == 'United_States':
@@ -264,7 +254,7 @@ def generateMissedTurns(region: str, superRegion: str=None):
         # for each grid cell
         for i, (coreBox, paddedBox) in enumerate(bboxes):
             coords = con.execute(f"""
-                SELECT DISTINCT id, ST_X(geometry), ST_Y(geometry) FROM intersections_United_States_sort
+                SELECT DISTINCT id, lon, lat FROM intersections_United_States_sort
                     WHERE bbox.xmin <= ? AND bbox.xmax >= ?
                       AND bbox.ymin <= ? AND bbox.ymax >= ?
             """, paddedBox)
@@ -277,13 +267,13 @@ def generateMissedTurns(region: str, superRegion: str=None):
             
             if not coordsDict:
                 continue
-
+            
             edges = con.execute(f"""
                 SELECT id AS from_id, neighbor_id, max_speed_mps, length_m, connecting_road_id AS road_id, class AS road_class FROM intersections_United_States_sort
                     WHERE neighbor_id IS NOT NULL
                       AND bbox.xmin <= ? AND bbox.xmax >= ?
                       AND bbox.ymin <= ? AND bbox.ymax >= ?
-            """, paddedBox).fetchall()
+            """, paddedBox)
 
             # keep track of in/out degrees for dead end trimming
             out_degree = Counter()
@@ -315,75 +305,77 @@ def generateMissedTurns(region: str, superRegion: str=None):
             pre = time.perf_counter_ns()
 
             # explore all neighbors.
-            for from_id, neighbor_id, max_speed_mps, length_m, road_id, road_class in edges:
-                pbar.update(1)
-                # ignore missed turns on residential roads because they're exceedingly unlikely to be the worst detour
-                # (they're in there so we can route through them though)
-                if road_class == 'residential':
-                    continue
-                
-                xmax, xmin, ymax, ymin = coreBox
+            while batch := edges.fetchmany(100_000):
+                for from_id, neighbor_id, max_speed_mps, length_m, road_id, road_class in batch:
+                    pbar.update(1)
+                    # ignore missed turns on residential roads because they're exceedingly unlikely to be the worst detour
+                    # (they're in there so we can route through them though)
+                    if road_class == 'residential':
+                        continue
+                    
+                    xmax, xmin, ymax, ymin = coreBox
 
-                if coordsDict[from_id][0] >= xmax or coordsDict[from_id][0] <= xmin or coordsDict[from_id][1] <= ymin or coordsDict[from_id][1] >= ymax:
-                    continue
+                    if coordsDict[from_id][0] > xmax or coordsDict[from_id][0] <= xmin or coordsDict[from_id][1] <= ymin or coordsDict[from_id][1] > ymax:
+                        continue
 
-                if out_degree[from_id] < 2 or in_degree[neighbor_id] < 2:
-                    # print('No alternate route (Dead end)')
-                    continue
-                
-                # check against bridges
-                pair = (from_id, neighbor_id) if from_id < neighbor_id else (neighbor_id, from_id)
-                if pair in bridges and dirEdgeCount[(from_id, neighbor_id)] == 1:
-                    # print('No alternate route (Bridge)')
-                    continue
+                    if out_degree[from_id] < 2 or in_degree[neighbor_id] < 2:
+                        # print('No alternate route (Dead end)')
+                        continue
+                    
+                    # check against bridges
+                    pair = (from_id, neighbor_id) if from_id < neighbor_id else (neighbor_id, from_id)
+                    if pair in bridges and dirEdgeCount[(from_id, neighbor_id)] == 1:
+                        # print('No alternate route (Bridge)')
+                        continue
 
-                status, touchedBorder, path, roads, cost = bi_AStarSB(adjDict, revAdjDict, coordsDict, src_id=from_id, dst_id=neighbor_id, avoid_rid=road_id)
+                    status, touchedBorder, path, roads, cost = bi_AStarSB(adjDict, revAdjDict, coordsDict, src_id=from_id, dst_id=neighbor_id, avoid_rid=road_id)
 
-                costDiff = cost - (length_m / max_speed_mps)
+                    if cost is None:
+                        continue
 
-                if status == 'FOUND' and not touchedBorder:
-                    missedTurns.append((
-                        from_id,
-                        neighbor_id,
-                        road_id,
-                        float(costDiff),
-                        list(path),
-                        list(roads),
-                    ))
-                elif status != 'UNREACHABLE':
-                    deferredEdges.append((
-                        from_id, 
-                        neighbor_id,
-                        max_speed_mps, 
-                        length_m, 
-                        road_id, 
-                        road_class
-                    ))
+                    costDiff = cost - (length_m / max_speed_mps)
 
-                if path is None or roads is None or cost is None:
-                    continue
+                    if status == 'FOUND' and not touchedBorder:
+                        missedTurns.append((
+                            from_id,
+                            neighbor_id,
+                            road_id,
+                            float(costDiff),
+                            list(path),
+                            list(roads),
+                        ))
+                    elif status != 'UNREACHABLE':
+                        deferredEdges.append((
+                            from_id, 
+                            neighbor_id,
+                            max_speed_mps, 
+                            length_m, 
+                            road_id, 
+                            road_class
+                        ))
 
-                # print()
+                    if path is None or roads is None or cost is None:
+                        continue
 
-                
-                # if costDiff > maxCostDiff:
-                #     maxCostDiff = costDiff
-                #     worstMissedTurn = (from_id, neighbor_id, path, roads)
+                    # print()
 
-                # -gemini
-                missedTurns.append((
-                    from_id,
-                    neighbor_id,
-                    road_id,
-                    float(costDiff),
-                    list(path),
-                    list(roads),
-                ))
+                    
+                    # if costDiff > maxCostDiff:
+                    #     maxCostDiff = costDiff
+                    #     worstMissedTurn = (from_id, neighbor_id, path, roads)
 
-                if len(missedTurns) >= BATCH_SIZE:
-                    flush_turns(con, region, missedTurns)
+                    # -gemini
+                    # missedTurns.append((
+                    #     from_id,
+                    #     neighbor_id,
+                    #     road_id,
+                    #     float(costDiff),
+                    #     list(path),
+                    #     list(roads),
+                    # ))
 
-                
+                    if len(missedTurns) >= BATCH_SIZE:
+                        flush_turns(con, region, missedTurns)
                 
             post = time.perf_counter_ns()
 
@@ -391,6 +383,8 @@ def generateMissedTurns(region: str, superRegion: str=None):
             pbar.write('')
 
             flush_turns(con, region, missedTurns)
+
+            del coordsDict, edges, adjDict, revAdjDict, undirAdjDict, dirEdgeCount, bridges
     
         full_post = time.perf_counter_ns()
 
@@ -400,11 +394,14 @@ def generateMissedTurns(region: str, superRegion: str=None):
         pbar.close()
 
 
+    #
     # SECOND PASS IF US, FIRST PASS OTHERWISE 
-    
+    #
+
+
     # extract coords for each intersection
     coords = con.sql(f"""
-        SELECT DISTINCT id, ST_X(geometry), ST_Y(geometry) FROM intersections_{region}
+        SELECT DISTINCT id, lon, lat FROM intersections_{region}
     """).fetchall()
 
     # transform to dict for id lookup
@@ -490,7 +487,6 @@ def generateMissedTurns(region: str, superRegion: str=None):
         if len(missedTurns) >= BATCH_SIZE:
             flush_turns(con, region, missedTurns)
 
-        pbar.update(1)
         
     post = time.perf_counter_ns()
 
@@ -526,18 +522,22 @@ def exploreMissedTurns(region: str):
             ORDER BY miss_cost DESC
     """).fetchall()
 
-    # extract coords for each intersection
-    coords = con.sql(f"""
-        SELECT DISTINCT id, ST_X(geometry), ST_Y(geometry) FROM intersections_{region}
-    """).fetchall()
-
     it = iter(rows)
     while not input('Next (q to stop):').startswith('q'):
         from_id, to_id, road_id, costDiff, path, roads = next(it)
+        fromCoords = con.execute(f"""
+            SELECT lon, lat FROM intersections_{region}
+                WHERE id = ?
+        """, (from_id))
+
+        toCoords = con.execute(f"""
+            SELECT lon, lat FROM intersections_{region}
+                WHERE id = ?
+        """, (to_id))
 
         print(costDiff)
 
-        createGPDVisual(fetchRouteLine(con, region, path, roads), region, coords, from_id, to_id)
+        createGPDVisual(fetchRouteLine(con, region, path, roads), region, fromCoords, toCoords, from_id, to_id)
         webbrowser.open( 'file:///' + os.path.join( os.path.abspath('./routes'), f"{region}_{from_id}_{to_id}_route.html") )
 
 

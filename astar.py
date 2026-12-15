@@ -45,7 +45,7 @@ def printPathTrace(path: list):
 
 # Calculate distance between 2 connectors (A -> B) on map using haversine formula (sphere distance)
 # * 0.995 to adjust for difference between WGS84 and spherical measures
-# / 29.06 to normalize to time
+# / 31.3 to normalize to time
 def calc_h(idA, idB, coords):
     lonA, latA = map(radians, coords[idA])
     lonB, latB = map(radians, coords[idB])
@@ -55,8 +55,9 @@ def calc_h(idA, idB, coords):
     
     a = sin(deltaLat / 2) ** 2 + cos(latA) * cos(latB) * ( sin(deltaLon / 2) ** 2 )
 
-    return 0.995 * 6_371_008.8 * 2 * asin(sqrt(a)) / 29.06
+    return 0.995 * 6_371_008.8 * 2 * asin(sqrt(a)) / 31.3
 
+# DO NOT USE
 # the SB stands for second-best; this algorithm skips over the best route, which in this case is taking the road from intersections src to dst.
 # returns -> (Status, touched_border, full path, roads of path, cost of best path)
 def astarSB(adjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None) -> (str, bool, list, list, float):
@@ -201,7 +202,7 @@ def bi_AStarSB(adjDict, revAdjDict, coords, src_id: str, dst_id: str, avoid_rid:
         
         # defer on exceedingly long paths
         if lowerBound > MAX_COST:
-            return None, None, None, 'DEFERRED', touchedBorder
+            return 'DEFERRED', touchedBorder, None, None, bestPathCost
 
         # eval front; else eval back
         # eval the side with less nodes to expand to
@@ -265,6 +266,7 @@ def bi_AStarSB(adjDict, revAdjDict, coords, src_id: str, dst_id: str, avoid_rid:
                 if road_id == avoid_rid:
                     continue
                 if not coords.get(antiNeighbor_id):
+                    touchedBorder = True
                     continue
 
                 tent_g = cur_g + road_cost
