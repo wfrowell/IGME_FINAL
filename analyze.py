@@ -684,8 +684,8 @@ def exploreMissedTurns(region: str):
 
 
 if __name__ == '__main__':
-    generateMissedTurns('United States')
+    generateMissedTurns('Maryland')
 
-    exploreMissedTurns('United States')
+    exploreMissedTurns('Maryland')
 
     
