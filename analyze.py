@@ -286,13 +286,16 @@ def generateMissedTurns(region: str, superRegion: str=None):
         )
     """)
 
+    # prune searches that will guaranteed not turn up a worse cost than this
+    costThreshold = 0
+
     missedTurns = []
     deferredEdges = []
 
     bridges = set()
 
-    # progress bar info; taken from database manually
-    totalEdges = 50_000_000
+    # progress bar info; taken from database manually; rough est
+    totalEdges = 100_000_000
 
     # different stuff for US specifically i dont have time to make this unanimous
     # if region == 'United_States':
@@ -380,7 +383,6 @@ def generateMissedTurns(region: str, superRegion: str=None):
                 # (they're in there so we can route through them though)
                 if road_class != 'residential':
                     candidateEdges.append((u, v, max_speed_mps, length_m, road_id, road_class))
-
 
         true_bridges, suspect_bridges = find_undirected_bridges(undirAdjDict, borderNodes)
         bridges.update(true_bridges)
@@ -528,12 +530,12 @@ def generateMissedTurns(region: str, superRegion: str=None):
             revAdjDict = defaultdict(list)
 
             while batch := edges.fetchmany(100_000):
-                # precompute cost
-                road_cost = length_m / max_speed_mps
-                adjDict[u].append((v, road_cost, road_id))
-                revAdjDict[v].append((u, road_cost, road_id))
-
                 for u, v, max_speed_mps, length_m, road_id, _ in batch:
+                    # precompute cost
+                    road_cost = length_m / max_speed_mps
+                    adjDict[u].append((v, road_cost, road_id))
+                    revAdjDict[v].append((u, road_cost, road_id))
+
                     if u != v:
                         # gemini
                         if v not in coordsDict:
@@ -603,7 +605,7 @@ def generateMissedTurns(region: str, superRegion: str=None):
 
             flush_turns(con, region, missedTurns)
 
-            del coreBox, paddedBox, borderNodes, coords, coordsDict, edges
+            del coreBox, paddedBox, borderNodes, coords, coordsDict, edges, adjDict, revAdjDict, tile_deferred
 
         full_post = time.perf_counter_ns()
 
@@ -682,8 +684,8 @@ def exploreMissedTurns(region: str):
 
 
 if __name__ == '__main__':
-    generateMissedTurns('Texas')
+    generateMissedTurns('United States')
 
-    exploreMissedTurns('Texas')
+    exploreMissedTurns('United States')
 
     

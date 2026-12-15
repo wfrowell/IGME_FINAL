@@ -211,7 +211,10 @@ def bi_AStarSB(adjDict, revAdjDict, coords, borderNodes: set, src_id: str, dst_i
             # neighbor id is the connector we are currently looking at
             for neighbor_id, road_cost, road_id in adj:
                 # THIS IS THE SECOND BEST PART
-                if road_id == avoid_rid:
+                if road_id == avoid_rid and (
+                    (cur_id == src_id and neighbor_id == dst_id)
+                    or (cur_id == dst_id and neighbor_id == src_id)
+                ):
                     continue
 
                 # Defer paths that exit coords
@@ -256,8 +259,12 @@ def bi_AStarSB(adjDict, revAdjDict, coords, borderNodes: set, src_id: str, dst_i
             # aka a backwards neighbor
             for antiNeighbor_id, road_cost, road_id in adj:
                 # THIS IS THE SECOND BEST PART
-                if road_id == avoid_rid:
+                if road_id == avoid_rid and (
+                    (antiNeighbor_id == src_id and cur_id == dst_id)
+                    or (antiNeighbor_id == dst_id and cur_id == src_id)
+                ):
                     continue
+                
                 # Defer paths that exit coords
                 if antiNeighbor_id in borderNodes:
                     touchedBorder = True
