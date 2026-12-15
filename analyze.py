@@ -1,10 +1,12 @@
 import time
+import math
 import geopandas as gpd
 import duckdb
 import os
 import folium
 import pyarrow as pa
 import webbrowser
+from tqdm import tqdm
 from load import *
 from astar import *
 from collections import defaultdict, Counter
@@ -172,6 +174,32 @@ def find_undirected_bridges(undir_adj: dict) -> set[tuple]:
 
     return bridges
 
+# buffers the US into 64 smaller boxes to check individually
+def bufferUS(con):
+    bbox = con.execute(f"""
+        SELECT bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax FROM United_States_bounds
+            LIMIT 1
+    """).fetchall()[0]
+
+    xmin, ymin, xmax, ymax = int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3])
+
+    xinc = int((xmax - xmin) / 8)
+    yinc = int((ymax - ymin) / 8)
+
+    # (xmax, xmin, ymax, ymin)
+    gridPairBoxes = [ ( (x + xinc, x, y + yinc, y), buffer_bbox_km((x + xinc, x, y + yinc, y)) ) for x in range(xmin, xmax - 1, xinc) for y in range(ymin, ymax - 1, yinc)]
+
+    return gridPairBoxes
+
+# -gemini; adds buffer to bounding box 
+def buffer_bbox_km(bbox: tuple, km: float = 50.0) -> dict:
+    xmax, xmin, ymax, ymin = bbox
+    dlat = km / 111.32
+    max_lat_rad = math.radians(max(abs(ymin), abs(ymax)))
+    dlon = km / (111.32 * math.cos(max_lat_rad))
+
+    return xmax + dlon, xmin - dlon, ymax + dlat, ymin - dlat
+
 def generateMissedTurns(region: str, superRegion: str=None):
     # format region to not mess up sql
     # superRegion used to specify, e.g., all the different Washington counties
@@ -190,8 +218,8 @@ def generateMissedTurns(region: str, superRegion: str=None):
 
     # make sure data is loaded
     try:
-        isDataLoaded = con.sql(f"""
-            SELECT EXISTS (SELECT 1 FROM intersections_{region})
+        isDataLoaded = con.sql("""
+            SELECT EXISTS (SELECT 1 FROM intersections_United_States_sort)
         """).materialize().fetchall()[0]
 
         print('loaded:', isDataLoaded)
@@ -201,6 +229,179 @@ def generateMissedTurns(region: str, superRegion: str=None):
     except:
         load(region, superRegion=superRegion)
 
+    # create folder for routes HTML
+    if not os.path.exists('./routes'):
+        os.mkdir('./routes')
+
+    # create table for detours for this region with their max costs
+    con.execute(f"""
+        CREATE OR REPLACE TABLE worst_turns_{region}
+        (
+            from_id VARCHAR,
+            to_id   VARCHAR,
+            road_id VARCHAR,
+            miss_cost DOUBLE,
+            path VARCHAR[],
+            roads VARCHAR[]
+        )
+    """)
+
+    missedTurns = []
+    deferredEdges = []
+
+    
+    # progress bar info; taken from database manually
+    totalEdges = 46_883_150
+
+
+    # different stuff for US specifically i dont have time to make this unanimous
+    if region == 'United_States':
+        bboxes = bufferUS(con)
+        
+        pbar = tqdm(total=totalEdges, desc="Exploring edges", unit="edge", mininterval=0.5)
+        full_pre = time.perf_counter_ns()
+
+        # for each grid cell
+        for i, (coreBox, paddedBox) in enumerate(bboxes):
+            coords = con.execute(f"""
+                SELECT DISTINCT id, ST_X(geometry), ST_Y(geometry) FROM intersections_United_States_sort
+                    WHERE bbox.xmin <= ? AND bbox.xmax >= ?
+                      AND bbox.ymin <= ? AND bbox.ymax >= ?
+            """, paddedBox)
+
+            coordsDict = {}
+
+            while batch := coords.fetchmany(100_000):
+                for cid, x, y in batch:
+                    coordsDict[cid] = (x, y)
+            
+            if not coordsDict:
+                continue
+
+            edges = con.execute(f"""
+                SELECT id AS from_id, neighbor_id, max_speed_mps, length_m, connecting_road_id AS road_id, class AS road_class FROM intersections_United_States_sort
+                    WHERE neighbor_id IS NOT NULL
+                      AND bbox.xmin <= ? AND bbox.xmax >= ?
+                      AND bbox.ymin <= ? AND bbox.ymax >= ?
+            """, paddedBox).fetchall()
+
+            # keep track of in/out degrees for dead end trimming
+            out_degree = Counter()
+            in_degree = Counter()
+
+            # keep undirected adjacency dict and directed edge counter for tarjan's bridge filtering (huge optimization)
+            undirAdjDict = defaultdict(set)
+            dirEdgeCount = Counter()
+
+            # transform to adjacency dict for lookup (roughly verbatim from gemini)
+            adjDict = defaultdict(list)
+            revAdjDict = defaultdict(list)
+            for u, v, max_speed_mps, length_m, road_id, _ in edges:
+                # precompute cost
+                road_cost = length_m / max_speed_mps
+                adjDict[u].append((v, road_cost, road_id))
+                revAdjDict[v].append((u, road_cost, road_id))
+
+                out_degree[u] += 1
+                in_degree[v] += 1
+                dirEdgeCount[(u, v)] += 1
+
+                if u != v:
+                    undirAdjDict[u].add(v)
+                    undirAdjDict[v].add(u)
+
+            bridges = find_undirected_bridges(undirAdjDict)
+            
+            pre = time.perf_counter_ns()
+
+            # explore all neighbors.
+            for from_id, neighbor_id, max_speed_mps, length_m, road_id, road_class in edges:
+                pbar.update(1)
+                # ignore missed turns on residential roads because they're exceedingly unlikely to be the worst detour
+                # (they're in there so we can route through them though)
+                if road_class == 'residential':
+                    continue
+                
+                xmax, xmin, ymax, ymin = coreBox
+
+                if coordsDict[from_id][0] >= xmax or coordsDict[from_id][0] <= xmin or coordsDict[from_id][1] <= ymin or coordsDict[from_id][1] >= ymax:
+                    continue
+
+                if out_degree[from_id] < 2 or in_degree[neighbor_id] < 2:
+                    # print('No alternate route (Dead end)')
+                    continue
+                
+                # check against bridges
+                pair = (from_id, neighbor_id) if from_id < neighbor_id else (neighbor_id, from_id)
+                if pair in bridges and dirEdgeCount[(from_id, neighbor_id)] == 1:
+                    # print('No alternate route (Bridge)')
+                    continue
+
+                status, touchedBorder, path, roads, cost = bi_AStarSB(adjDict, revAdjDict, coordsDict, src_id=from_id, dst_id=neighbor_id, avoid_rid=road_id)
+
+                costDiff = cost - (length_m / max_speed_mps)
+
+                if status == 'FOUND' and not touchedBorder:
+                    missedTurns.append((
+                        from_id,
+                        neighbor_id,
+                        road_id,
+                        float(costDiff),
+                        list(path),
+                        list(roads),
+                    ))
+                elif status != 'UNREACHABLE':
+                    deferredEdges.append((
+                        from_id, 
+                        neighbor_id,
+                        max_speed_mps, 
+                        length_m, 
+                        road_id, 
+                        road_class
+                    ))
+
+                if path is None or roads is None or cost is None:
+                    continue
+
+                # print()
+
+                
+                # if costDiff > maxCostDiff:
+                #     maxCostDiff = costDiff
+                #     worstMissedTurn = (from_id, neighbor_id, path, roads)
+
+                # -gemini
+                missedTurns.append((
+                    from_id,
+                    neighbor_id,
+                    road_id,
+                    float(costDiff),
+                    list(path),
+                    list(roads),
+                ))
+
+                if len(missedTurns) >= BATCH_SIZE:
+                    flush_turns(con, region, missedTurns)
+
+                
+                
+            post = time.perf_counter_ns()
+
+            pbar.write(f'Completed A* detour exploration of {region} (grid cell {i}) in {(post - pre) / 1_000_000_000} s')
+            pbar.write('')
+
+            flush_turns(con, region, missedTurns)
+    
+        full_post = time.perf_counter_ns()
+
+        pbar.write(f'Completed full first pass A* detour exploration of {region} in {(full_post - full_pre) / 1_000_000_000} s')
+        pbar.write('')
+
+        pbar.close()
+
+
+    # SECOND PASS IF US, FIRST PASS OTHERWISE 
+    
     # extract coords for each intersection
     coords = con.sql(f"""
         SELECT DISTINCT id, ST_X(geometry), ST_Y(geometry) FROM intersections_{region}
@@ -223,7 +424,7 @@ def generateMissedTurns(region: str, superRegion: str=None):
     undirAdjDict = defaultdict(set)
     dirEdgeCount = Counter()
 
-    # transform to adjacency dict for lookup (roughly verbatim from gemini)
+    # transform to adjacency dict for lookup
     adjDict = defaultdict(list)
     revAdjDict = defaultdict(list)
     for u, v, max_speed_mps, length_m, road_id, _ in edges:
@@ -242,29 +443,12 @@ def generateMissedTurns(region: str, superRegion: str=None):
 
     bridges = find_undirected_bridges(undirAdjDict)
 
-    # create folder for routes HTML
-    if not os.path.exists('./routes'):
-        os.mkdir('./routes')
-
-    # create table for detours for this region with their max costs
-    con.execute(f"""
-        CREATE OR REPLACE TABLE worst_turns_{region}
-        (
-            from_id VARCHAR,
-            to_id   VARCHAR,
-            road_id VARCHAR,
-            miss_cost DOUBLE,
-            path VARCHAR[],
-            roads VARCHAR[]
-        )
-    """)
-
-    missedTurns = []
-
-    pre = time.time_ns()
+    pbar = tqdm(total=totalEdges, desc="Exploring deferred edges (second pass)", unit="edges", mininterval=0.5)
+    pre = time.perf_counter_ns()
 
     # explore all neighbors.
-    for from_id, neighbor_id, max_speed_mps, length_m, road_id, road_class in edges:
+    for from_id, neighbor_id, max_speed_mps, length_m, road_id, road_class in deferredEdges if deferredEdges else edges:
+        pbar.update(1)
         # ignore missed turns on residential roads because they're exceedingly unlikely to be the worst detour
         # (they're in there so we can route through them though)
         if road_class == 'residential':
@@ -305,13 +489,21 @@ def generateMissedTurns(region: str, superRegion: str=None):
 
         if len(missedTurns) >= BATCH_SIZE:
             flush_turns(con, region, missedTurns)
-    
-    post = time.time_ns()
 
-    print(f'Completed A* detour exploration of {region} in {(post - pre) / 1_000_000_000} s')
-    print()
+        pbar.update(1)
+        
+    post = time.perf_counter_ns()
+
+    if deferredEdges:
+        pbar.write(f'Completed full second pass A* detour exploration of {region} in {(post - pre) / 1_000_000_000} s')
+        pbar.write('')
+    else:
+        pbar.write(f'Completed A* detour exploration of {region} in {(post - pre) / 1_000_000_000} s')
+        pbar.write('')
 
     flush_turns(con, region, missedTurns)
+
+    pbar.close()
     
     # createGPDVisual(fetchRouteLine(con, region, worstMissedTurn[2], worstMissedTurn[3]), region, coords, worstMissedTurn[0], worstMissedTurn[1])
     
@@ -350,8 +542,8 @@ def exploreMissedTurns(region: str):
 
 
 if __name__ == '__main__':
-    generateMissedTurns('Texas')
+    generateMissedTurns('United States')
 
-    exploreMissedTurns('Texas')
+    exploreMissedTurns('United States')
 
     

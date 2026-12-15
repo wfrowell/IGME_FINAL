@@ -1,6 +1,8 @@
 # Loads the OvertureMaps data into a local .ddb file
 import time
 import duckdb
+import math
+import os
 
 CONUS_BBOX = (-125.0, 24.4, -66.9, 49.4)  # (xmin, ymin, xmax, ymax)
 # -partially gemini; limits the HTTP requests by filtering to only the bounds of the region and the necessary schemas
@@ -80,6 +82,77 @@ def attach_overture_bbox(con, region: str='United_States', superRegion: str=None
         """)
 
     print('Saved overture parquets')
+
+# load function adapted for continental US
+# -gemini mostly
+# def downloadUSParquets():
+#     region = 'United_States'
+#     con = duckdb.connect("local.ddb")
+
+#     # load extensions/setup
+#     con.execute("""
+#         INSTALL spatial; LOAD spatial;
+#         INSTALL httpfs;  LOAD httpfs;
+        
+#         SET geometry_always_xy = true;
+
+#         SET threads = 4; SET http_retries = 10; SET http_timeout = 120;
+#     """)
+
+#     os.makedirs("local_conus", exist_ok=True)
+
+#     release = con.execute("SELECT latest FROM 'https://stac.overturemaps.org/catalog.json'").fetchone()[0]
+
+#     # slice US into 6 vertical strips and download them into seperate parquet files locally
+#     for i, lon_min in enumerate(range(CONUS_BBOX[0], -65, 10)):
+#         lon_max = lon_min + 10
+#         segments_out = f'local_conus/segments_{i}.parquet'
+#         connectors_out = f'local_conus/connectors_{i}.parquet'
+
+#         if os.path.exists(segments_out) and os.path.exists(connectors_out):
+#             continue  # already downloaded -> makes this script resumable
+        
+#         # read urls contained in each strip
+#         seg_files = con.execute(f"""
+#             SELECT list(assets.aws.href)
+#             FROM read_parquet('https://stac.overturemaps.org/{release}/collections.parquet')
+#                 WHERE collection = 'segment'
+#                 -- ensure it falls within vertical strip
+#                   AND bbox.xmin <= {lon_max} AND bbox.xmax >= {lon_min}
+#                   AND bbox.ymin <= 49.4      AND bbox.ymax >= 24.4
+#         """).fetchone()[0]
+
+#         con_files = con.execute(f"""
+#             SELECT list(assets.aws.href)
+#             FROM read_parquet('https://stac.overturemaps.org/{release}/collections.parquet')
+#             WHERE collection = 'connector'
+#             AND bbox.xmin <= {lon_max} AND bbox.xmax >= {lon_min}
+#             AND bbox.ymin <= 49.4      AND bbox.ymax >= 24.4
+#         """).fetchone()[0]
+
+#         # filter to required columns and save locally
+#         con.execute(f"""
+#             COPY (
+#                 SELECT id, class, connectors, road_flags,
+#                     access_restrictions, prohibited_transitions,
+#                     bbox, geometry
+#                 FROM read_parquet($files)
+#                 WHERE subtype = 'road'
+#                 AND bbox.xmin >= {lon_min} AND bbox.xmin < {lon_max}
+#                 AND bbox.ymin >= 24.4      AND bbox.ymin <= 49.4
+#             ) TO '{segments_out}' (FORMAT PARQUET)
+#         """, {"files": seg_files})
+
+#         con.execute(f"""
+#             COPY (
+#                 SELECT id, ST_X(geometry) AS lon, ST_Y(geometry) AS lat, bbox
+#                 FROM read_parquet($files)
+#                 WHERE bbox.xmin >= {lon_min} AND bbox.xmin < {lon_max}
+#                 AND bbox.ymin >= 24.4      AND bbox.ymin <= 49.4
+#             ) TO '{connectors_out}' (FORMAT PARQUET)
+#         """, {"files": con_files})
+
+#     print('Saved overture parquets for CONUS')
 
 """
     - Can only have one region with the same name loaded at a time (whatever who cares)

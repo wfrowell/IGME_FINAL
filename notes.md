@@ -15,10 +15,10 @@
 - Within A*, there is definitely still the possibility of dead ends being calculated, but it's fine to calculate those because it should end up being a loop. At this point, that and other such edge cases should simply be excluded from results during post-analysis.
 
 
-## Times (seconds)
+## Times
 - US:
-    - Road generation:
-    - Intersection generation:
+    - Road generation: 15 mins 15 secs
+    - Intersection generation: 33 mins 48 secs
     - A* SB search: 
 - Maryland:
     - Road generation:

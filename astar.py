@@ -4,6 +4,7 @@ from collections import defaultdict
 from math import cos, sin, asin, radians, sqrt
 
 INF = float('inf')
+MAX_COST = float(1200)  # max cost cutoff to defer check
 
 class Node:
     def __init__(self):
@@ -57,7 +58,8 @@ def calc_h(idA, idB, coords):
     return 0.995 * 6_371_008.8 * 2 * asin(sqrt(a)) / 29.06
 
 # the SB stands for second-best; this algorithm skips over the best route, which in this case is taking the road from intersections src to dst.
-def astarSB(adjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None) -> (list, list, float):
+# returns -> (Status, touched_border, full path, roads of path, cost of best path)
+def astarSB(adjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None) -> (str, bool, list, list, float):
     if src_id == dst_id:
         return None
 
@@ -143,10 +145,11 @@ def astarSB(adjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None) -> (
 def bi_AStarSB(adjDict, revAdjDict, coords, src_id: str, dst_id: str, avoid_rid: str=None) -> (list, list, float):
     if src_id == dst_id or not coords.get(dst_id) or not coords.get(src_id):
         # print('Invalid dest')
-        return None, None, None
+        return 'UNREACHABLE', False, None, None, None
         
     bestPathCost = INF
     meetNode = None
+    touchedBorder = False  # check if we need to defer the path because it exceeds the border
 
     # initial h
     h0 = calc_h(src_id, dst_id, coords)
@@ -173,21 +176,37 @@ def bi_AStarSB(adjDict, revAdjDict, coords, src_id: str, dst_id: str, avoid_rid:
 
     # iterate through both, evaluating whichever is cheaper
     while src_openConns and dst_openConns:
+        # strip all stale nodes at once, preventing stalling when one side hits a dead end
+        while src_openConns and src_openConns[0][1] > fnodes[src_openConns[0][2]].g:
+            heapq.heappop(src_openConns)
+        while dst_openConns and dst_openConns[0][1] > bnodes[dst_openConns[0][2]].g:
+            heapq.heappop(dst_openConns)
+
+        if not src_openConns or not dst_openConns:
+            break
+
         fcost = src_openConns[0][0]
         bcost = dst_openConns[0][0]
 
         # break on either cost being greater than the best path cost (impossible because the best path is twice as long as either path)
+        # or the lower bound exceeds direct_cost + max_detour_sec
         if fcost >= bestPathCost or bcost >= bestPathCost:
             break
 
+        # get lower bound of best possible path
+        lowerBound = max(src_openConns[0][0], dst_openConns[0][0])
+
+        if lowerBound >= bestPathCost:
+            break
+        
+        # defer on exceedingly long paths
+        if lowerBound > MAX_COST:
+            return None, None, None, 'DEFERRED', touchedBorder
+
         # eval front; else eval back
-        if fcost <= bcost:
+        # eval the side with less nodes to expand to
+        if len(src_openConns) <= len(dst_openConns):
             _, cur_g, cur_id = heapq.heappop(src_openConns)
-            
-            # Check if node is stale; aka we already found a cheaper cost
-            tmp_cur = fnodes.get(cur_id)
-            if tmp_cur is not None and cur_g > tmp_cur.g:
-                continue
             
             # get neighbors
             adj = adjDict.get(cur_id, ())
@@ -197,7 +216,10 @@ def bi_AStarSB(adjDict, revAdjDict, coords, src_id: str, dst_id: str, avoid_rid:
                 # THIS IS THE SECOND BEST PART
                 if road_id == avoid_rid:
                     continue
+
+                # Defer paths that exit coords
                 if not coords.get(neighbor_id):
+                    touchedBorder = True
                     continue
 
                 # calc tentative g cost of current node
@@ -267,7 +289,7 @@ def bi_AStarSB(adjDict, revAdjDict, coords, src_id: str, dst_id: str, avoid_rid:
 
     if meetNode is None:
         # print('No path found')
-        return None, None, None
+        return 'UNREACHABLE', touchedBorder, None, None, None
 
 
     fwdPath, fwdRoads = getPath(fnodes, meetNode)
@@ -279,4 +301,4 @@ def bi_AStarSB(adjDict, revAdjDict, coords, src_id: str, dst_id: str, avoid_rid:
     # print('Path:')
     # printPathTrace(fullPath)
 
-    return fullPath, fullRoads, bestPathCost
+    return 'FOUND', touchedBorder, fullPath, fullRoads, bestPathCost
